@@ -6,18 +6,20 @@ interface ControlsPopoverProps {
 }
 
 const KEY_ROWS: Array<{ keys: string; action: string }> = [
-  { keys: 'W A S D / Arrows', action: 'Move, ride, or fly' },
+  { keys: 'W A S D / Arrows', action: 'Carve, skate, or fly bike' },
+  { keys: 'Space', action: 'Ollie · Super Rail/Wall Flip Launch' },
+  { keys: 'E', action: 'Rail Grind Snap · Mid-Air & Rail Tricks' },
+  { keys: 'Shift', action: 'Kinetic Push / Hover Bike Hyper-Boost' },
+  { keys: 'C / Q', action: 'Switch Character / Element Stance' },
+  { keys: 'LMB / J', action: 'Elemental Melee Combo / Air Drop Slam' },
+  { keys: 'RMB / K', action: 'Canon Element-Tech Skill (2.6× on rails)' },
+  { keys: 'B / X / Tab', action: 'Guard Break · Dodge/Parry · Boss Lock-On' },
+  { keys: 'R', action: 'Hydrogen Fusion Overdrive (100%)' },
+  { keys: 'Y / T', action: 'Boss Arena Mode / 5-Wave Colosseum Trial' },
   { keys: 'F', action: 'Mount / Dismount Hover Bike' },
-  { keys: 'G', action: 'Enter / Exit Hidden Entrance' },
-  { keys: 'B', action: 'Dance Mode (Inside Cavern)' },
-  { keys: 'Space / E', action: 'Jump · Glide · Fly Bike Up' },
-  { keys: 'C / Q / Ctrl', action: 'Fly Hover Bike Down' },
-  { keys: 'Shift', action: 'Sprint / Hover Bike Boost' },
-  { keys: 'Mouse Drag', action: 'Orbit or look around' },
-  { keys: 'Scroll Wheel', action: 'Zoom camera distance' },
-  { keys: 'V', action: 'Toggle Third-Person / Free Cam' },
-  { keys: '1 – 6', action: 'Travel between BANQ regions' },
-  { keys: 'H', action: 'Hide / Show bottom controls' },
+  { keys: 'G / B (Cavern)', action: 'Mycelium Rave Entrance / Dance Mode' },
+  { keys: 'Mouse Drag / Scroll', action: 'Orbit camera / Zoom distance' },
+  { keys: '1 – 6 · V · Esc', action: 'Regions · Free Cam · Pause Menu' },
 ];
 
 export function ControlsPopover({ open, onClose }: ControlsPopoverProps) {
@@ -26,12 +28,12 @@ export function ControlsPopover({ open, onClose }: ControlsPopoverProps) {
   return (
     <div
       role="dialog"
-      aria-label="Exploration Controls"
-      className="fixed top-16 right-6 sm:right-[206px] z-30 w-[300px] rounded-xl bg-[#0e1117]/95 border border-white/12 p-4 text-[#f4f1ea] shadow-2xl"
+      aria-label="Action & Exploration Controls"
+      className="fixed top-16 right-6 sm:right-[206px] z-30 w-[330px] rounded-xl bg-[#0e1117]/95 border border-white/12 p-4 text-[#f4f1ea] shadow-2xl"
     >
       <div className="flex items-center justify-between pb-2.5 mb-3 border-b border-white/10">
         <h3 className="font-display text-sm font-semibold tracking-wide">
-          Controls
+          Controls · Skate &amp; Combat
         </h3>
         <button
           type="button"
@@ -42,7 +44,7 @@ export function ControlsPopover({ open, onClose }: ControlsPopoverProps) {
           <X className="w-3.5 h-3.5" />
         </button>
       </div>
-      <dl className="space-y-2 text-xs">
+      <dl className="space-y-1.5 text-xs">
         {KEY_ROWS.map((row) => (
           <div key={row.keys} className="flex items-center justify-between gap-3">
             <dt className="font-mono-tabular text-[#e8c170] shrink-0">

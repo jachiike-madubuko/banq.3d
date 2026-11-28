@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { SEAM_ISLAND_CENTER } from '../../canon/wiki';
+import { SEAM_ISLAND_CENTER, StoryStateId } from '../../canon/wiki';
 import { ColliderRegistry } from '../colliders';
 import { mulberry32 } from '../noise';
 import { applyPainterlyUplift, createContactShadow, PainterlyUniforms } from '../painterly';
@@ -17,6 +17,7 @@ export interface RegionBuildResult {
   group: THREE.Group;
   landmark: THREE.Group;
   update: (dt: number, elapsed: number) => void;
+  setStoryState?: (state: StoryStateId) => void;
 }
 
 /**

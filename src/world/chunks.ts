@@ -2,8 +2,8 @@ import * as THREE from 'three';
 import { applyPainterlyUplift, PainterlyUniforms } from './painterly';
 import { groundHeightAt, terrainColorAt } from './terrain';
 
-const CHUNK_SIZE = 96;
-const ACTIVE_RADIUS = 6; // 13x13 chunks (~1,250m visible terrain diameter around explorer)
+const CHUNK_SIZE = 128;
+const ACTIVE_RADIUS = 7; // 15x15 chunks (~1,800m visible terrain diameter around explorer)
 
 interface ChunkRecord {
   key: string;
@@ -116,7 +116,7 @@ export class ChunkManager {
         if (dist > ACTIVE_RADIUS + 0.5) continue;
         const cx = centerCx + dx;
         const cz = centerCz + dz;
-        const lod = dist <= 1.8 ? 0 : dist <= 3.8 ? 1 : 2;
+        const lod = dist <= 2.0 ? 0 : dist <= 4.3 ? 1 : 2;
         needed.add(this.getKey(cx, cz));
         this.ensureChunk(cx, cz, lod);
       }

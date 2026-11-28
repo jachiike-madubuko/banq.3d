@@ -17,10 +17,10 @@ export class WorldWater {
       uSunDir: { value: new THREE.Vector3(0.45, 0.78, -0.42).normalize() },
       uSunColor: { value: new THREE.Color('#fff2d4') },
       uHorizonColor: { value: new THREE.Color('#b8daf2') },
-      uCollectiveCenter: { value: new THREE.Vector2(-380, 380) },
+      uCollectiveCenter: { value: new THREE.Vector2(-1150, 1150) },
     };
 
-    const geo = new THREE.PlaneGeometry(4800, 4800, 160, 160);
+    const geo = new THREE.PlaneGeometry(9600, 9600, 180, 180);
     geo.rotateX(-Math.PI / 2);
 
     const mat = new THREE.ShaderMaterial({
@@ -72,7 +72,7 @@ export class WorldWater {
         void main() {
           vec2 p = vWorldPos.xz;
           float dCol = length(p - uCollectiveCenter);
-          float nanoMask = 1.0 - smoothstep(145.0, 270.0, dCol);
+          float nanoMask = 1.0 - smoothstep(255.0, 435.0, dCol);
 
           float c1 = noise(p * 0.12 + vec2(uTime * 0.22, -uTime * 0.18));
           float c2 = noise(p * 0.24 - vec2(uTime * 0.26, uTime * 0.15));
@@ -105,7 +105,7 @@ export class WorldWater {
           surfaceCol += uSunColor * spec * 1.15;
 
           float camDist = length(cameraPosition - vWorldPos);
-          float fogFactor = 1.0 - exp(-pow(camDist * 0.00088, 2.0));
+          float fogFactor = 1.0 - exp(-pow(camDist * 0.00042, 2.0));
           surfaceCol = mix(surfaceCol, uHorizonColor, clamp(fogFactor, 0.0, 1.0));
 
           float alpha = mix(0.84, 0.94, fresnel);

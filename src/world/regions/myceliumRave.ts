@@ -5,8 +5,8 @@ import { applyPainterlyUplift, createContactShadow, PainterlyUniforms } from '..
 import { groundHeightAt } from '../terrain';
 import { ProceduralTextures } from '../textures';
 
-export const MYCELIUM_ENTRANCE_POS = { x: 318, z: -328 };
-export const MYCELIUM_CAVERN_CENTER = { x: 380, y: -180, z: -380 };
+export const MYCELIUM_ENTRANCE_POS = { x: 1015, z: -1025 };
+export const MYCELIUM_CAVERN_CENTER = { x: 1150, y: -180, z: -1150 };
 export const MYCELIUM_CAVERN_RADIUS = 62;
 export const MYCELIUM_CAVERN_SPAWN = {
   x: MYCELIUM_CAVERN_CENTER.x - 30,

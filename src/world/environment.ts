@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { STORY_STATES, StoryStateId } from '../canon/wiki';
 import { PainterlyUniforms } from './painterly';
 import { clamp, smoothstep } from './noise';
 
@@ -9,9 +10,10 @@ export class WorldEnvironment {
   public readonly skyMesh: THREE.Mesh;
   public readonly fog: THREE.FogExp2;
   public readonly sunDir = new THREE.Vector3(0.45, 0.78, -0.42).normalize();
-  public timeOfDay = 10.4; // Default: bright Ghibli late-morning golden daylight
+  public timeOfDay = 10.4; // Default: bright late-morning golden daylight
   public cycleRunning = false;
   public cavernMode = false;
+  public storyState: StoryStateId = 's1_semifinals';
 
   private readonly skyUniforms: {
     uTopColor: { value: THREE.Color };
@@ -53,8 +55,8 @@ export class WorldEnvironment {
     scene.environmentIntensity = 0.55;
     pmrem.dispose();
 
-    // Horizon-matched atmospheric fog calibrated for 10x region vistas
-    this.fog = new THREE.FogExp2('#b8daf2', 0.00088);
+    // Horizon-matched atmospheric fog calibrated for 4x frontier vistas
+    this.fog = new THREE.FogExp2('#b8daf2', 0.00044);
     scene.fog = this.fog;
 
     // Warm directional key light with player-tracking shadow frustum
@@ -88,7 +90,7 @@ export class WorldEnvironment {
       uNightAmount: { value: 0 },
     };
 
-    const skyGeo = new THREE.SphereGeometry(1350, 32, 20);
+    const skyGeo = new THREE.SphereGeometry(3200, 32, 20);
     const skyMat = new THREE.ShaderMaterial({
       uniforms: this.skyUniforms,
       side: THREE.BackSide,
@@ -188,6 +190,14 @@ export class WorldEnvironment {
     this.timeOfDay = ((hours % 24) + 24) % 24;
   }
 
+  public setStoryState(state: StoryStateId): void {
+    this.storyState = state;
+    const info = STORY_STATES.find((s) => s.id === state);
+    if (info) {
+      this.setTimeOfDay(info.defaultTimeOfDay);
+    }
+  }
+
   public setCavernMode(inCavern: boolean): void {
     this.cavernMode = inCavern;
     this.skyMesh.visible = !inCavern;
@@ -275,14 +285,27 @@ export class WorldEnvironment {
       .copy(this._nightGround)
       .lerp(this._dayGround, dayFactor);
 
-    // Match fog to horizon seamlessly & scale density dynamically with regional weather
+    // Story State atmospheric mood shift (Ashy aftermath in S2, tension in S3 Breach)
+    let storySunMul = 1.0;
+    let storyFogMul = 1.0;
+    if (this.storyState === 's2_aftermath') {
+      storySunMul = 0.84;
+      storyFogMul = 1.24;
+      this._tmpColorB.lerp(new THREE.Color('#c9bdb0'), 0.28);
+    } else if (this.storyState === 's3_merkle_breach') {
+      storySunMul = 0.88;
+      storyFogMul = 1.18;
+      this._tmpColorB.lerp(new THREE.Color('#1d383c'), 0.24);
+    }
+
+    // Match fog to horizon seamlessly & scale density dynamically for 4x frontier vistas
     this.fog.color.copy(this._tmpColorB);
     const baseFog = clamp(
-      0.00072 + nightFactor * 0.00028 + sunsetBand * 0.00012,
-      0.00064,
-      0.00118,
+      0.00038 + nightFactor * 0.00018 + sunsetBand * 0.00009,
+      0.00034,
+      0.00066,
     );
-    this.fog.density = clamp(baseFog * fogMul, 0.00052, 0.0021);
+    this.fog.density = clamp(baseFog * fogMul * storyFogMul, 0.00028, 0.00145);
 
     // Sun / moon color & intensities dynamically driven by regional weather + fusion flash
     const lightColor = this.sunLight.color;
@@ -294,7 +317,7 @@ export class WorldEnvironment {
     this.skyUniforms.uSunColor.value.copy(lightColor);
 
     const baseSunIntensity = 0.75 + dayFactor * 1.75 + sunsetBand * 0.3;
-    this.sunLight.intensity = baseSunIntensity * sunMul + explosionFlash * 2.2;
+    this.sunLight.intensity = baseSunIntensity * sunMul * storySunMul + explosionFlash * 2.2;
 
     this.hemiLight.color.copy(this._tmpColorB).lerp(this._tmpColorA, 0.35);
     this.hemiLight.groundColor.copy(this._nightGround).lerp(this._dayGround, dayFactor);

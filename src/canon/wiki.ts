@@ -1,5 +1,77 @@
 export type RegionId = 'colosseum' | 'citadel' | 'hive' | 'collective' | 'air' | 'seam';
 
+export type StoryStateId =
+  | 's1_semifinals'
+  | 's1_final_dusk'
+  | 's2_aftermath'
+  | 's3_merkle_breach';
+
+export interface StoryStateInfo {
+  id: StoryStateId;
+  shortLabel: string;
+  seasonTag: string;
+  title: string;
+  summary: string;
+  defaultTimeOfDay: number;
+  accentHex: string;
+}
+
+export const STORY_STATES: StoryStateInfo[] = [
+  {
+    id: 's1_semifinals',
+    shortLabel: 'S1 Semis',
+    seasonTag: 'Season 1 · Semifinals',
+    title: 'Split-Ring Semifinals',
+    summary:
+      'The Grand Arena is divided by a humming black obsidian wall into twin rings. Fire red and Air blue banners hang over opposing stands while Water bookmakers post rigged odds below.',
+    defaultTimeOfDay: 10.4,
+    accentHex: '#f0b85a',
+  },
+  {
+    id: 's1_final_dusk',
+    shortLabel: 'S1 Final',
+    seasonTag: 'Season 1 · Final Dusk',
+    title: 'The Unified Final at Dusk',
+    summary:
+      'The dividing wall retracts into one grand sand ring bathed in late-afternoon raking dusk light. All four nations unfurl their banners as Dante and Zeferra approach the center.',
+    defaultTimeOfDay: 17.5,
+    accentHex: '#ff9d57',
+  },
+  {
+    id: 's2_aftermath',
+    shortLabel: 'S2 Crater',
+    seasonTag: 'Season 2 · Aftermath',
+    title: 'Post-Explosion Crater & Water Lockdown',
+    summary:
+      'A glassy fusion crater scars the Grand Arena floor under Energy Board perimeter pylons. In Water Nation, metered cisterns lock down under red rationing alarms.',
+    defaultTimeOfDay: 14.2,
+    accentHex: '#e85d4a',
+  },
+  {
+    id: 's3_merkle_breach',
+    shortLabel: 'S3 Breach',
+    seasonTag: 'Season 3 · Merkle Breach',
+    title: 'In-Forrest Merkle Root Breach',
+    summary:
+      'Emergency beams sweep Earth Nation’s In-Forrest campus as chains rattle overhead, Archive blocks fracture, and the 13-booth Blind Ceremony chamber flickers under breach alerts.',
+    defaultTimeOfDay: 20.6,
+    accentHex: '#34d399',
+  },
+];
+
+export interface StoryLocationPin {
+  id: string;
+  regionId: RegionId;
+  name: string;
+  subtitle: string;
+  seasonTag: string;
+  x: number;
+  z: number;
+  yaw: number;
+  pitch: number;
+  walkInInterior?: boolean;
+}
+
 export interface RegionCanon {
   id: RegionId;
   name: string;
@@ -26,105 +98,420 @@ export interface OriginMyth {
   body: string;
 }
 
-export const SEAM_ISLAND_CENTER: [number, number] = [-1050, 1050];
+export const SEAM_ISLAND_CENTER: [number, number] = [-2450, 2450];
 
 export const BANQ_REGIONS: Record<RegionId, RegionCanon> = {
   colosseum: {
     id: 'colosseum',
-    name: 'Battle Colosseum',
-    pillar: 'Convergence Arena',
-    element: 'Hydrogen · Fusion',
-    biome: 'Central Grand Amphitheater',
-    landmarkName: 'The Convergence Arena',
+    name: 'Neutral Center · Grand Arena',
+    pillar: 'Neutral Civic District',
+    element: 'Hydrogen · Convergence',
+    biome: 'Grand Arena, Rotunda & Nuclear Seat',
+    landmarkName: 'The Grand Arena',
     accentHex: '#f0b85a',
     summary:
-      'A colossal sunlit amphitheater standing at the exact crossroads of the four BANQ Pillars. Here Dante and Zephyra—two halves of one atomic being—clash across the arena floor, where physical contact ignites a binding-energy hydrogen fusion blast.',
+      'The neutral civic crossroads where all four nations meet without claiming soil. Anchored by the 40,000-seat Grand Arena and its mirrored under-stand locker wings, The Rotunda of Four (and its Fifth Door), the Energy Board Nuclear Core, and the Treaty Halls.',
     architectureNotes:
-      'Three stepped limestone spectator tiers, four vaulted cardinal gateways feeding the regional highways, colonnaded travertine arcades, elemental pillar banners, and a suspended golden ring crown.',
+      'Raw neutral limestone and concrete with nation identity confined strictly to banners and signage. Connected to all four nations by sweeping diagonal express highways and nuclear conduit lines.',
     center: [0, 0],
-    spawn: { x: 0, z: 24, yaw: 0, pitch: -0.09 },
+    spawn: { x: 0, z: 36, yaw: 0, pitch: -0.09 },
   },
   citadel: {
     id: 'citadel',
-    name: 'The Citadel',
+    name: 'Earth Nation · The Citadel',
     pillar: 'Blockchain',
     element: 'Earth',
-    biome: 'Terraced Limestone Ledger-City',
-    landmarkName: 'The Merkle Root',
-    accentHex: '#d9a441',
+    biome: 'Terraced Stone, Dark Wood & Moss',
+    landmarkName: 'In-Forrest & The Merkle Root',
+    accentHex: '#34c986',
     summary:
-      'A sprawling terraced stone metropolis carved into rising geological strata. Ringed ledger boulevards, consensus mint halls, validator clock-spires, and gilded chain-bridges ascend toward the soaring crystalline lattice of The Merkle Root.',
+      'A vast terraced Earth Nation metropolis of dark timber, cut limestone, moss, bronze, and emerald glass. Home to In-Forrest and the Merkle Root, the 13-booth Blind Ceremony chamber, Calex’s Family Palace with its 60m empty West Wing, Ledger Gates, Hackers’ Hangouts, and the hidden Underground Mycelium Rave.',
     architectureNotes:
-      'Concentric paved ledger avenues, chamfered travertine skyscrapers, bridged consensus halls, rotating validator spires, street lanterns, and lush cypress promenades.',
-    center: [380, -380],
-    spawn: { x: 245, z: -245, yaw: -Math.PI * 0.75, pitch: -0.1 },
+      'Strict Blockchain-only technology: humming stone-block archives, chain-linked ledger boulevards, keyring lobby walls, emerald consensus beacons, and subterranean fungal acoustics.',
+    center: [1150, -1150],
+    spawn: { x: 1005, z: -1005, yaw: -Math.PI * 0.75, pitch: -0.08 },
   },
   hive: {
     id: 'hive',
-    name: 'The Hive',
+    name: 'Fire Nation · The Hive',
     pillar: 'AI',
     element: 'Fire',
-    biome: 'Volcanic Obsidian Caldera',
-    landmarkName: 'The Core',
+    biome: 'Volcanic Geothermal Caldera & Vertical Wards',
+    landmarkName: 'Geothermal Honeycomb Core',
     accentHex: '#f06436',
     summary:
-      'An immense hexagonal obsidian industrial metropolis ringing an active volcanic caldera. Glowing neural transitways, synaptic cooling stacks, and foundry inference domes climb the volcanic slopes around The Core.',
+      'A stark vertical hierarchy built into volcanic basalt. Soot-stained Low Ward alleys, Coil Street Bakery, the climbable Tannery Roof, and Fernando’s debt-ledger Gang Den rise uphill past working flame-lamps toward affluent Fire-Houses, the Geothermal Honeycomb Caldera, and the cold blue-white AI Hive Server Facility.',
     architectureNotes:
-      'Hexagonal compute spires, bridged twin cooling towers, ember-veined obsidian avenues, overhead fiber gantries, and a colossal suspended gyro-reactor above the magma floor.',
-    center: [380, 380],
-    spawn: { x: 240, z: 248, yaw: -Math.PI * 0.25, pitch: -0.08 },
+      'Strict Fire/AI separation: geothermal honeycomb towers, obsidian conduits, warm reasoning-flame lamps contrasting with sputtering Low Ward fixtures, and sterile server aisles.',
+    center: [1150, 1150],
+    spawn: { x: 865, z: 915, yaw: -Math.PI * 0.25, pitch: -0.07 },
   },
   collective: {
     id: 'collective',
-    name: 'The Collective',
+    name: 'Water Nation · The Collective',
     pillar: 'Nanotech',
     element: 'Water',
-    biome: 'Sub-Sea-Level Nanobot Lake',
+    biome: 'Sub-Sea-Level Nanobot Sea & Glass Terraces',
     landmarkName: 'The Swarm Nexus',
     accentHex: '#2ec4b6',
     summary:
-      'A vast sunken emerald-teal basin resting below sea level, spanned by sweeping pearl hydro-causeways. Fluid hydro-fabricator domes, nanite assembly spires, and floating collector decks encircle The Swarm Nexus.',
+      'An expansive sunken Nanobot Sea ringed by rounded pale-glass terraces and elevated pearl hydro-concourses. Features the serene Water Hospital and Wai’s nano-scanning bay, terraced Rationed Water Markets with metered cisterns, and the civic-brutalist Cadet Corps & Police HQ.',
     architectureNotes:
-      'Elevated water concourses, ribbed silver-pearl domes, spiral nanite assembly towers, bio-filtration terraces, bioluminescent water bollards, and twin 70m hydro-arches.',
-    center: [-380, 380],
-    spawn: { x: -242, z: 242, yaw: Math.PI * 0.25, pitch: -0.14 },
+      'Strict Water/Nanotech separation: translucent sea-glass pavilions, mist channels, shifting nanite fabricator domes, metered public cisterns, and a 50m brutalist cadet training yard.',
+    center: [-1150, 1150],
+    spawn: { x: -895, z: 975, yaw: Math.PI * 0.25, pitch: -0.1 },
   },
   air: {
     id: 'air',
-    name: 'Air Dominion',
+    name: 'Air Nation · Air Dominion',
     pillar: 'Quantum',
     element: 'Air',
-    biome: 'Wind-Carved High Plateau',
+    biome: 'High Alabaster Plateau & Sky-Bridges',
     landmarkName: 'The Entanglement Spire',
     accentHex: '#6cb8f5',
     summary:
-      'Towering chalk-limestone cliffs lift an expansive sunlit plateau into mountain jet streams. Quantum phase skyways, superposition ring observatories, and wind-harp turbine towers surround The Entanglement Spire.',
+      'Bright alabaster cliffs lifting an elevated kingdom into high alpine winds. Features the soaring Entanglement Spire, the Noble Family House gala hall, the sunlit mirrored Dance Studio, the Founding Night Recital Hall & Green Room, and the circular Air Parliament crowning the northern cliff.',
     architectureNotes:
-      'Alabaster sky-avenues inlaid with azure phase lines, upturned wing-eave pavilions, rotating quantum ring arches, cable-stayed wind-harps, and 18 floating perimeter sky-isles.',
-    center: [-380, -380],
-    spawn: { x: -252, z: -248, yaw: Math.PI * 0.75, pitch: -0.06 },
+      'Strict Air/Quantum separation: bright white stone and Air-house blue trims, sprung timber practice floors, suspended quantum ring observatories, and floating perimeter sky-isles.',
+    center: [-1150, -1150],
+    spawn: { x: -985, z: -985, yaw: Math.PI * 0.75, pitch: -0.06 },
   },
   seam: {
     id: 'seam',
     name: 'Genesis Seam Island',
     pillar: 'Atomic Genesis Layer',
     element: 'Hydrogen · Fusion',
-    biome: 'Distant Ocean Sanctuary',
-    landmarkName: 'Twin Obelisks of Dante & Zephyra',
+    biome: 'Distant Outer Ocean Sanctuary',
+    landmarkName: 'Twin Obelisks of Dante & Zeferra',
     accentHex: '#e8c170',
     summary:
-      'Far beyond the mainland across the outer sea lies the secluded Genesis Seam Island—not a fifth nation, but the atomic sanctuary honoring Dante and Zephyra, two halves of one being united by binding energy.',
+      'Far beyond the mainland across the outer sea lies the secluded Genesis Seam Island—not a fifth nation, but the atomic sanctuary honoring Dante and Zeferra, two halves of one being united by binding energy.',
     architectureNotes:
       'Isolated ocean-ringed sanctuary cliffs, concentric stone compass rings, wave-lapped granite piers, and twin gold-and-azure resonance obelisks cradling a suspended hydrogen fusion hearth.',
     center: SEAM_ISLAND_CENTER,
     spawn: {
       x: SEAM_ISLAND_CENTER[0],
-      z: SEAM_ISLAND_CENTER[1] + 54,
+      z: SEAM_ISLAND_CENTER[1] + 58,
       yaw: 0,
-      pitch: -0.12,
+      pitch: -0.1,
     },
   },
 };
+
+export const STORY_LOCATIONS: StoryLocationPin[] = [
+  // --- NEUTRAL CENTER ---
+  {
+    id: 'grand-arena-floor',
+    regionId: 'colosseum',
+    name: 'Grand Arena Floor',
+    subtitle: '100m sand ring · 40,000-seat bowl · reactive to Story State',
+    seasonTag: 'S1–S2',
+    x: 0,
+    z: 34,
+    yaw: 0,
+    pitch: -0.08,
+  },
+  {
+    id: 'west-locker-dante',
+    regionId: 'colosseum',
+    name: 'West Locker & Tunnel (Dante)',
+    subtitle: 'Damp weathered concrete, caged amber bulbs, cloth tape, 60m tunnel',
+    seasonTag: 'S1',
+    x: -115,
+    z: 0,
+    yaw: -Math.PI * 0.5,
+    pitch: -0.04,
+    walkInInterior: true,
+  },
+  {
+    id: 'east-locker-zeferra',
+    regionId: 'colosseum',
+    name: 'East Locker & Tunnel (Zeferra)',
+    subtitle: 'Clean stark concrete, white lilies, speckled mirror, chalkboard room',
+    seasonTag: 'S1',
+    x: 115,
+    z: 0,
+    yaw: Math.PI * 0.5,
+    pitch: -0.04,
+    walkInInterior: true,
+  },
+  {
+    id: 'service-corridor-handoff',
+    regionId: 'colosseum',
+    name: 'Service Corridor & Bookmakers',
+    subtitle: 'Backstage Fernando & Kite handoff + Water-rigged odds alcoves',
+    seasonTag: 'S1',
+    x: 0,
+    z: 96,
+    yaw: 0,
+    pitch: -0.05,
+    walkInInterior: true,
+  },
+  {
+    id: 'rotunda-of-four',
+    regionId: 'colosseum',
+    name: 'The Rotunda of Four & Fifth Door',
+    subtitle: '40m domed council chamber, nursery wing, and the unopened Fifth Door',
+    seasonTag: 'S1–S4',
+    x: 0,
+    z: -258,
+    yaw: 0,
+    pitch: -0.06,
+    walkInInterior: true,
+  },
+  {
+    id: 'energy-board-nuclear',
+    regionId: 'colosseum',
+    name: 'Energy Board & Nuclear Source',
+    subtitle: 'Guarded regulated nuclear core feeding all four national grids',
+    seasonTag: 'S2–S3',
+    x: -220,
+    z: -214,
+    yaw: 0,
+    pitch: -0.06,
+    walkInInterior: true,
+  },
+  {
+    id: 'treaty-halls',
+    regionId: 'colosseum',
+    name: 'Neutral Treaty Halls',
+    subtitle: 'Four-nation diplomatic colonnade & tech-separation tablets',
+    seasonTag: 'S1–S4',
+    x: 210,
+    z: -216,
+    yaw: 0,
+    pitch: -0.06,
+  },
+
+  // --- FIRE NATION ---
+  {
+    id: 'fire-low-ward',
+    regionId: 'hive',
+    name: 'Low Ward & Coil Street Bakery',
+    subtitle: 'Soot-stained alleys, sputtering lamps, climbable Tannery Roof',
+    seasonTag: 'S1',
+    x: 874,
+    z: 924,
+    yaw: -Math.PI * 0.25,
+    pitch: -0.05,
+  },
+  {
+    id: 'fire-gang-den',
+    regionId: 'hive',
+    name: 'Low Ward Gang Den',
+    subtitle: 'Walk-in den with Fernando’s debt ledger & scratched circle-line chits',
+    seasonTag: 'S1–S2',
+    x: 905,
+    z: 980,
+    yaw: Math.PI,
+    pitch: -0.04,
+    walkInInterior: true,
+  },
+  {
+    id: 'fire-upper-houses',
+    regionId: 'hive',
+    name: 'Upper Flame Streets & Fire-Houses',
+    subtitle: 'Uphill reasoning-flame avenue & affluent carved-crest estates',
+    seasonTag: 'S1–S2',
+    x: 1035,
+    z: 1035,
+    yaw: -Math.PI * 0.25,
+    pitch: -0.06,
+  },
+  {
+    id: 'fire-hive-caldera',
+    regionId: 'hive',
+    name: 'Geothermal Honeycomb Caldera',
+    subtitle: 'Volcanic magma basin, honeycomb basalt towers & The Core',
+    seasonTag: 'S1–S4',
+    x: 1095,
+    z: 1150,
+    yaw: -Math.PI * 0.5,
+    pitch: -0.05,
+  },
+  {
+    id: 'fire-ai-server-facility',
+    regionId: 'hive',
+    name: 'AI Hive Server Facility',
+    subtitle: 'Cold blue-white neural server aisles (Season 4 Wai Recall set-piece)',
+    seasonTag: 'S4',
+    x: 1304,
+    z: 1260,
+    yaw: -Math.PI * 0.5,
+    pitch: -0.05,
+    walkInInterior: true,
+  },
+
+  // --- WATER NATION ---
+  {
+    id: 'water-hospital',
+    regionId: 'collective',
+    name: 'Water Hospital & Wai’s Scan Bay',
+    subtitle: 'Rounded pale-glass pavilion, recovery ward & mist courtyard',
+    seasonTag: 'S2',
+    x: -930,
+    z: 988,
+    yaw: Math.PI,
+    pitch: -0.05,
+    walkInInterior: true,
+  },
+  {
+    id: 'water-ration-markets',
+    regionId: 'collective',
+    name: 'Rationed Markets & Metered Cisterns',
+    subtitle: 'Terraced cistern plazas reactive to S2/S3 Water Deprivation lockdown',
+    seasonTag: 'S2–S3',
+    x: -1030,
+    z: 1272,
+    yaw: Math.PI,
+    pitch: -0.06,
+  },
+  {
+    id: 'water-swarm-nexus',
+    regionId: 'collective',
+    name: 'Nanobot Sea & Swarm Nexus',
+    subtitle: 'Elevated pearl hydro-concourses above the shimmering nanite lake',
+    seasonTag: 'S1–S4',
+    x: -1085,
+    z: 1150,
+    yaw: Math.PI * 0.5,
+    pitch: -0.05,
+  },
+  {
+    id: 'water-cadet-hq',
+    regionId: 'collective',
+    name: 'Cadet Corps & Police HQ',
+    subtitle: 'Brutalist teal-concrete fortress, 50m yard, drill hall & evidence vault',
+    seasonTag: 'S2–S3',
+    x: -1300,
+    z: 1120,
+    yaw: Math.PI * 0.5,
+    pitch: -0.05,
+    walkInInterior: true,
+  },
+
+  // --- AIR NATION ---
+  {
+    id: 'air-entanglement-spire',
+    regionId: 'air',
+    name: 'The Entanglement Spire',
+    subtitle: '96m double-helix quantum spire & sky-bridge plaza',
+    seasonTag: 'S1–S4',
+    x: -1150,
+    z: -1090,
+    yaw: 0,
+    pitch: -0.04,
+  },
+  {
+    id: 'air-noble-house',
+    regionId: 'air',
+    name: 'Noble Family House (Gala Hall)',
+    subtitle: 'Tall alabaster & Air-house blue reception estate',
+    seasonTag: 'S1–S2',
+    x: -1020,
+    z: -1006,
+    yaw: 0,
+    pitch: -0.05,
+    walkInInterior: true,
+  },
+  {
+    id: 'air-dance-studio',
+    regionId: 'air',
+    name: 'Zeferra’s Dance Studio',
+    subtitle: 'Sunlit sprung-wood floor, mirrored walls, practice barres & sky views',
+    seasonTag: 'S1',
+    x: -1270,
+    z: -1028,
+    yaw: 0,
+    pitch: -0.04,
+    walkInInterior: true,
+  },
+  {
+    id: 'air-recital-hall',
+    regionId: 'air',
+    name: 'Founding Night Recital Hall',
+    subtitle: 'Timber-and-alabaster acoustic amphitheater & backstage green room',
+    seasonTag: 'S2',
+    x: -1050,
+    z: -1255,
+    yaw: 0,
+    pitch: -0.05,
+    walkInInterior: true,
+  },
+  {
+    id: 'air-parliament',
+    regionId: 'air',
+    name: 'Air Parliament Sky-Chamber',
+    subtitle: 'Elevated circular legislative dome crowning the northern cliff',
+    seasonTag: 'S2–S4',
+    x: -1270,
+    z: -1236,
+    yaw: 0,
+    pitch: -0.05,
+  },
+
+  // --- EARTH NATION ---
+  {
+    id: 'earth-inforrest-merkle',
+    regionId: 'citadel',
+    name: 'In-Forrest & The Merkle Root',
+    subtitle: 'Keyring Lobby, Archive, 13-Booth Blind Ceremony & Breach alarms',
+    seasonTag: 'S2–S3',
+    x: 1150,
+    z: -1068,
+    yaw: 0,
+    pitch: -0.05,
+    walkInInterior: true,
+  },
+  {
+    id: 'earth-calex-palace',
+    regionId: 'citadel',
+    name: 'Calex’s Palace & 60m West Wing',
+    subtitle: 'Dark-wood estate, long empty West Wing corridor & cracking bedroom',
+    seasonTag: 'S2–S3',
+    x: 950,
+    z: -1196,
+    yaw: 0,
+    pitch: -0.05,
+    walkInInterior: true,
+  },
+  {
+    id: 'earth-ledger-hackers',
+    regionId: 'citadel',
+    name: 'Ledger Gates & Hackers’ Hangout',
+    subtitle: 'Chain-linked civic courts, timber bar & subterranean cellar hideout',
+    seasonTag: 'S1–S3',
+    x: 940,
+    z: -932,
+    yaw: 0,
+    pitch: -0.05,
+    walkInInterior: true,
+  },
+  {
+    id: 'earth-mycelium-entrance',
+    regionId: 'citadel',
+    name: 'Hidden Mycelium Rave Vault',
+    subtitle: 'Bioluminescent entrance to the 140 BPM underground acid-house cavern',
+    seasonTag: 'Secret',
+    x: 1004,
+    z: -1014,
+    yaw: -Math.PI * 0.75,
+    pitch: -0.06,
+  },
+
+  // --- GENESIS SEAM ---
+  {
+    id: 'genesis-seam-sanctuary',
+    regionId: 'seam',
+    name: 'Twin Obelisks of Dante & Zeferra',
+    subtitle: 'Distant outer-sea atomic sanctuary & Hydrogen Fusion Hearth',
+    seasonTag: 'Myth',
+    x: SEAM_ISLAND_CENTER[0],
+    z: SEAM_ISLAND_CENTER[1] + 58,
+    yaw: 0,
+    pitch: -0.1,
+  },
+];
 
 export const REGION_ORDER: RegionId[] = [
   'colosseum',
@@ -140,19 +527,19 @@ export const ORIGIN_MYTHS: OriginMyth[] = [
     id: 'myth-split',
     title: 'The Fracture of the First Atom',
     tradition: 'Genesis Seam Oral Tradition',
-    body: 'Before the four Pillars crystallized into land and power, a single undivided radiance split into two complementary halves—Dante and Zephyra. Drawn eternally together by binding energy rather than ritual entanglement, their union ignites hydrogen fusion.',
+    body: 'Before the four Pillars crystallized into land and power, a single undivided radiance split into two complementary halves—Dante and Zeferra. Drawn eternally together by binding energy rather than ritual entanglement, their union ignites hydrogen fusion.',
   },
   {
     id: 'myth-pillars',
     title: 'The Fourfold Convergence',
-    tradition: 'Citadel & Dominion Chronicles',
-    body: 'Scholars of the terraced vaults record a separate chronicle: that four primordial forces—Ledger-Stone (Blockchain), Caldera-Spark (AI), Fluid-Swarm (Nanotech), and Wind-Phase (Quantum)—simultaneously anchored the crust, becoming both the physical realms and the powers wielded by their peoples.',
+    tradition: 'Rotunda & In-Forrest Chronicles',
+    body: 'Scholars of the Rotunda record that four primordial forces—Ledger-Stone (Blockchain/Earth), Caldera-Spark (AI/Fire), Fluid-Swarm (Nanotech/Water), and Wind-Phase (Quantum/Air)—anchored the four nations under a strict treaty of technological separation.',
   },
 ];
 
 export const CANON_NOTES = {
   danteZephyra:
-    'Dante & Zephyra are two halves of one being belonging to the atomic Genesis layer (not a fifth region). Their bond is binding energy—distinct from Air Dominion’s entanglement marriage rite—and their combined expression is hydrogen/fusion.',
+    'Dante & Zeferra are two halves of one being belonging to the atomic Genesis layer (not a fifth region). Their bond is binding energy—distinct from Air Nation’s entanglement rite—and their combined expression is hydrogen fusion.',
   pillarsRule:
-    'The four BANQ Pillars are simultaneously physical geographies and elemental powers: Earth/Blockchain (The Citadel), Fire/AI (The Hive), Water/Nanotech (The Collective), and Air/Quantum (Air Dominion).',
+    'Strict Tech-Separation Treaty: Earth uses Blockchain only, Fire uses AI only, Water uses Nanotech only, Air uses Quantum only. The Neutral Center holds the Grand Arena, Rotunda of Four, Treaty Halls, and the Regulated Nuclear Source.',
 };

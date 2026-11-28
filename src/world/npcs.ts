@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { RegionId, SEAM_ISLAND_CENTER } from '../canon/wiki';
+import { RegionId, SEAM_ISLAND_CENTER, StoryStateId } from '../canon/wiki';
 import { applyPainterlyUplift, createContactShadow, PainterlyUniforms } from './painterly';
 import { MYCELIUM_CAVERN_CENTER, RavePulseEnvelope } from './regions/myceliumRave';
 import { groundHeightAt, WATER_LEVEL } from './terrain';
@@ -34,7 +34,10 @@ interface NpcDefinition {
   trimColor: string;
   speed: number;
   startNode: number;
+  stationary?: boolean;
+  fixedPos?: [number, number];
   lines: string[];
+  storyLines?: Partial<Record<StoryStateId, string[]>>;
 }
 
 interface LiveNpc {
@@ -59,10 +62,6 @@ interface LiveNpc {
   isTalking: boolean;
 }
 
-/**
- * Connected waypoint pathfinding node graphs following each region's real streets,
- * plazas, hydro-concourses, plateau avenues, and subterranean cavern walkways.
- */
 function buildRingAndCrossGraph(
   cx: number,
   cz: number,
@@ -70,7 +69,6 @@ function buildRingAndCrossGraph(
   outerR: number,
 ): PathNode[] {
   const nodes: PathNode[] = [];
-  // 0..7 = inner ring, 8..15 = outer ring
   for (let i = 0; i < 8; i++) {
     const a = (i / 8) * Math.PI * 2;
     nodes.push({
@@ -93,18 +91,19 @@ function buildRingAndCrossGraph(
 const [SEAM_X, SEAM_Z] = SEAM_ISLAND_CENTER;
 
 const REGION_GRAPHS: Record<NpcRealm, PathNode[]> = {
-  // Battle Colosseum (0, 0): Outer ring boulevard & cardinal gateway approaches
+  // Neutral Civic Center (0, 0): Outer Grand Arena ring (r=96) + Rotunda approach
   colosseum: [
-    { x: 0, z: 74, neighbors: [1, 7] },
-    { x: 52, z: 52, neighbors: [0, 2] },
-    { x: 74, z: 0, neighbors: [1, 3] },
-    { x: 52, z: -52, neighbors: [2, 4] },
-    { x: 0, z: -74, neighbors: [3, 5] },
-    { x: -52, z: -52, neighbors: [4, 6] },
-    { x: -74, z: 0, neighbors: [5, 7] },
-    { x: -52, z: 52, neighbors: [6, 0] },
+    { x: 0, z: 96, neighbors: [1, 7] },
+    { x: 68, z: 68, neighbors: [0, 2] },
+    { x: 96, z: 0, neighbors: [1, 3] },
+    { x: 68, z: -68, neighbors: [2, 4] },
+    { x: 0, z: -96, neighbors: [3, 5, 8] },
+    { x: -68, z: -68, neighbors: [4, 6] },
+    { x: -96, z: 0, neighbors: [5, 7] },
+    { x: -68, z: 68, neighbors: [6, 0] },
+    { x: 0, z: -245, neighbors: [4] },
   ],
-  // Distant Genesis Seam Island (-1050, 1050): Sanctuary plaza ring & ocean promenade
+  // Distant Genesis Seam Island (-2450, +2450)
   seam: [
     { x: SEAM_X, z: SEAM_Z + 32, neighbors: [1, 7, 8] },
     { x: SEAM_X + 24, z: SEAM_Z + 24, neighbors: [0, 2, 9] },
@@ -120,30 +119,30 @@ const REGION_GRAPHS: Record<NpcRealm, PathNode[]> = {
     { x: SEAM_X - 44, z: SEAM_Z - 44, neighbors: [5] },
     { x: SEAM_X - 44, z: SEAM_Z + 44, neighbors: [7, 8] },
   ],
-  // The Citadel: Ledger Ring Boulevards (r=68 & r=132) + SW arrival promenade near spawn & hidden entrance
+  // Earth Nation (+1150, -1150): In-Forrest ring + SW Ledger Gates & Mycelium Vault approach
   citadel: [
-    ...buildRingAndCrossGraph(380, -380, 68, 132),
-    // Extra nodes along SW arrival promenade & hidden entrance (indices 16..18)
-    { x: 262, z: -262, neighbors: [17, 11] },
-    { x: 294, z: -294, neighbors: [16, 18, 11] },
-    { x: 312, z: -320, neighbors: [17, 3] },
+    ...buildRingAndCrossGraph(1150, -1150, 122, 226),
+    { x: 955, z: -968, neighbors: [17, 11] },
+    { x: 1004, z: -1014, neighbors: [16, 18, 11] },
+    { x: 1058, z: -1064, neighbors: [17, 3] },
   ],
-  // The Hive: Volcanic Caldera Rim Ring & Neural Transitways
+  // Fire Nation (+1150, +1150): Caldera ring + Low Ward -> Upper Streets uphill climb
   hive: [
-    ...buildRingAndCrossGraph(380, 380, 128, 195),
-    { x: 256, z: 262, neighbors: [13, 5] },
+    ...buildRingAndCrossGraph(1150, 1150, 148, 252),
+    { x: 892, z: 942, neighbors: [17] },
+    { x: 965, z: 992, neighbors: [16, 13, 5] },
   ],
-  // The Collective: Elevated Hydro-Concourse Rings over Nanobot Lake
+  // Water Nation (-1150, +1150): Nanobot Sea hydro-concourse rings + Hospital approach
   collective: [
-    ...buildRingAndCrossGraph(-380, 380, 74, 146),
-    { x: -260, z: 260, neighbors: [15, 7] },
+    ...buildRingAndCrossGraph(-1150, 1150, 110, 215),
+    { x: -948, z: 1005, neighbors: [15, 7] },
   ],
-  // Air Dominion: High Plateau Quantum Skyways
+  // Air Nation (-1150, -1150): High Alabaster Plateau rings + SE entry plaza
   air: [
-    ...buildRingAndCrossGraph(-380, -380, 72, 140),
-    { x: -264, z: -264, neighbors: [9, 1] },
+    ...buildRingAndCrossGraph(-1150, -1150, 92, 184),
+    { x: -1010, z: -1010, neighbors: [9, 1] },
   ],
-  // Underground Mycelium Rave: Subterranean Dancefloor Ring & Exit Corridor
+  // Underground Mycelium Rave beneath Earth Nation (+1150, -180, -1150)
   'mycelium-rave': [
     { x: MYCELIUM_CAVERN_CENTER.x + 20, z: MYCELIUM_CAVERN_CENTER.z, neighbors: [1, 7] },
     { x: MYCELIUM_CAVERN_CENTER.x + 15, z: MYCELIUM_CAVERN_CENTER.z + 15, neighbors: [0, 2] },
@@ -157,24 +156,220 @@ const REGION_GRAPHS: Record<NpcRealm, PathNode[]> = {
   ],
 };
 
-// Connect Citadel arrival spur cleanly into existing ring nodes
 REGION_GRAPHS.citadel[11].neighbors.push(16, 17);
 REGION_GRAPHS.citadel[3].neighbors.push(18);
-REGION_GRAPHS.hive[13].neighbors.push(16);
-REGION_GRAPHS.hive[5].neighbors.push(16);
+REGION_GRAPHS.hive[13].neighbors.push(17);
+REGION_GRAPHS.hive[5].neighbors.push(17);
 REGION_GRAPHS.collective[15].neighbors.push(16);
 REGION_GRAPHS.collective[7].neighbors.push(16);
 REGION_GRAPHS.air[9].neighbors.push(16);
 REGION_GRAPHS.air[1].neighbors.push(16);
 
 const NPC_DEFINITIONS: NpcDefinition[] = [
-  // --- BATTLE COLOSSEUM (WORLD CENTER) ---
+  // =========================================================================
+  // CANON CAST STORY NPCs (Stationed at Exact Seasons 1-4 Landmarks!)
+  // =========================================================================
+  {
+    id: 'canon-fernando',
+    name: 'Fernando',
+    role: 'Low Ward Debt Broker · Red Sash',
+    realm: 'colosseum',
+    realmLabel: 'Grand Arena · Service Corridor',
+    accentHex: '#e84a3c',
+    cloakColor: '#8c2222',
+    tunicColor: '#2d2626',
+    trimColor: '#ff5a3c',
+    speed: 0,
+    startNode: 0,
+    stationary: true,
+    fixedPos: [-4, 94],
+    lines: [
+      'Quiet in the service corridor, kid. Keep your cloth tape tight on that left forearm and stay off the bookmakers’ lines until the bell.',
+      'Kite’s already paid for the quiet handoff—just step through the West Tunnel when the red banners drop.',
+    ],
+    storyLines: {
+      s2_aftermath: [
+        'Look what you did to the Grand Arena floor—glassed clean through to the foundation. The Energy Board’s sealing the crater right now.',
+        'My chits back in the Low Ward Gang Den just doubled in value overnight.',
+      ],
+    },
+  },
+  {
+    id: 'canon-kite',
+    name: 'Kite',
+    role: 'Tall Grey Coat · Private Box Patron',
+    realm: 'colosseum',
+    realmLabel: 'Grand Arena · Service Corridor',
+    accentHex: '#94a3b8',
+    cloakColor: '#525b68',
+    tunicColor: '#c4cad2',
+    trimColor: '#e2e8f0',
+    speed: 0,
+    startNode: 0,
+    stationary: true,
+    fixedPos: [4, 94],
+    lines: [
+      'From my high box above the southwest stands, every semifinal looks like choreography. What happens when the dividing wall lowers at dusk will not be.',
+      'Remember the Rotunda of Four north of here—four seats, four pillars, and a Fifth Door carved into unbroken stone.',
+    ],
+    storyLines: {
+      s1_final_dusk: [
+        'The black split wall is down. Dusk light is cutting right across the sand—this is the moment the four nations have been bracing for.',
+      ],
+      s3_merkle_breach: [
+        'The Merkle Root alarms are echoing all the way from Earth Nation. Someone didn’t just read the Blind Ceremony—they broke it open.',
+      ],
+    },
+  },
+  {
+    id: 'canon-wai',
+    name: 'Wai',
+    role: 'Nanotech Diagnostics · Water Hospital',
+    realm: 'collective',
+    realmLabel: 'Water Nation · Water Hospital',
+    accentHex: '#2ec4b6',
+    cloakColor: '#d9f2f2',
+    tunicColor: '#1f5b66',
+    trimColor: '#5eead4',
+    speed: 0,
+    startNode: 0,
+    stationary: true,
+    fixedPos: [-925, 1020],
+    lines: [
+      'Hold still by the nano-scanning bay. The Water Hospital mist channels keep nanite interference below clinical thresholds.',
+      'Your cellular telemetry matches nothing in our Nanotech registry—nor anything I ever logged back at the AI Hive Server Facility.',
+    ],
+    storyLines: {
+      s2_aftermath: [
+        'After the Grand Arena explosion, Water Nation locked the Rationed Markets’ metered cisterns under red alert. People are counting drops while the Swarm Nexus runs full tilt.',
+      ],
+    },
+  },
+  {
+    id: 'canon-calex',
+    name: 'Calex',
+    role: 'Earth Noble Heir · Family Palace',
+    realm: 'citadel',
+    realmLabel: 'Earth Nation · Calex’s Family Palace',
+    accentHex: '#34c986',
+    cloakColor: '#2d4739',
+    tunicColor: '#d8cfb8',
+    trimColor: '#dfb053',
+    speed: 0,
+    startNode: 0,
+    stationary: true,
+    fixedPos: [956, -1240],
+    lines: [
+      'Walk down our sixty-meter West Wing if you want to hear what silence sounds like in Earth Nation. Every tall timber door stays shut.',
+      'At the far end of the corridor, the stone floor in my bedroom has started cracking—right in time with the tremors under In-Forrest.',
+    ],
+    storyLines: {
+      s3_merkle_breach: [
+        'The chains above In-Forrest are rattling so loud we can hear them from the Palace terrace! Get to the Merkle Root before the Archive fractures completely.',
+      ],
+    },
+  },
+  {
+    id: 'canon-ari',
+    name: 'Ari',
+    role: 'Ledger Hacker · Hangout Cellar',
+    realm: 'citadel',
+    realmLabel: 'Earth Nation · Hackers’ Hangout',
+    accentHex: '#34d399',
+    cloakColor: '#283630',
+    tunicColor: '#465e53',
+    trimColor: '#34d399',
+    speed: 0,
+    startNode: 0,
+    stationary: true,
+    fixedPos: [966, -974],
+    lines: [
+      'No AI rigs, no Quantum relays—strictly bare-metal Blockchain node racks down in this cellar. Tech-Separation Treaty keeps us honest.',
+      'We’ve been mirroring the Reference-Client Hall hashes from In-Forrest. Something inside the 13-booth Blind Ceremony doesn’t sum up.',
+    ],
+    storyLines: {
+      s3_merkle_breach: [
+        'Every hash on our cellar racks just went crimson! The S3 Merkle Breach is live—someone forced the Blind Ceremony seal!',
+      ],
+    },
+  },
+  {
+    id: 'canon-keyholder-son',
+    name: 'Keyholder’s Son',
+    role: 'In-Forrest Keyring Lobby Steward',
+    realm: 'citadel',
+    realmLabel: 'Earth Nation · In-Forrest Lobby',
+    accentHex: '#dfb053',
+    cloakColor: '#463225',
+    tunicColor: '#e2d8c4',
+    trimColor: '#dfb053',
+    speed: 0,
+    startNode: 0,
+    stationary: true,
+    fixedPos: [1096, -1096],
+    lines: [
+      'Every bronze keyring on this Lobby wall opens one vault in the Stone-Block Archive or one booth in the 13-Booth Blind Ceremony Chamber.',
+      'From the high crossing balcony above the Merkle Root, you can see the Archive and Ceremony Chamber in a single line of sight.',
+    ],
+    storyLines: {
+      s3_merkle_breach: [
+        'Two keyrings are missing from the wall and the Archive monoliths are tilting off their plinths! The breach alarms won’t stop!',
+      ],
+    },
+  },
+  {
+    id: 'canon-lowward-boss',
+    name: 'Coil Street Enforcer',
+    role: 'Low Ward Gang Den',
+    realm: 'hive',
+    realmLabel: 'Fire Nation · Low Ward Gang Den',
+    accentHex: '#f06436',
+    cloakColor: '#332424',
+    tunicColor: '#4d3632',
+    trimColor: '#ff7038',
+    speed: 0,
+    startNode: 0,
+    stationary: true,
+    fixedPos: [905, 991],
+    lines: [
+      'See those dark stone chits on the ledger table—scratched with a circle and a single line? That’s how debts are counted down here in Low Ward.',
+      'Our lamps sputter while the Upper Fire-Houses burn steady reasoning-flame all night. Skate the Tannery Roof outside if you want a clean look uphill.',
+    ],
+  },
+  {
+    id: 'canon-dark-general',
+    name: 'The Dark General',
+    role: 'Cadet Corps & Police HQ Commander',
+    realm: 'collective',
+    realmLabel: 'Water Nation · Cadet Corps HQ',
+    accentHex: '#38bdf8',
+    cloakColor: '#1b2c36',
+    tunicColor: '#2f4954',
+    trimColor: '#52f0df',
+    speed: 0,
+    startNode: 0,
+    stationary: true,
+    fixedPos: [-1328, 1120],
+    lines: [
+      'Fifty meters of open concrete yard, an evidence vault on the north flank, and a holding cell on the south. Discipline is how Water Nation survives.',
+      'Run the brutalist wall-ride monoliths across this yard if you think your kinetic skates or board can outpace my cadets.',
+    ],
+    storyLines: {
+      s2_aftermath: [
+        'Water rationing orders came straight down from the council after the Grand Arena blast. The metered cisterns stay locked until order is restored.',
+      ],
+    },
+  },
+
+  // =========================================================================
+  // PATROLLING REGIONAL CITIZENS & LORE GUIDES
+  // =========================================================================
   {
     id: 'colosseum-voss',
     name: 'Arena Herald Voss',
-    role: 'Convergence Referee',
+    role: 'Grand Arena Steward',
     realm: 'colosseum',
-    realmLabel: 'Battle Colosseum · World Crossroads',
+    realmLabel: 'Neutral Center · Grand Arena',
     accentHex: '#f0b85a',
     cloakColor: '#5c262a',
     tunicColor: '#f3ebda',
@@ -182,35 +377,33 @@ const NPC_DEFINITIONS: NpcDefinition[] = [
     speed: 4.5,
     startNode: 0,
     lines: [
-      'Dante! Zephyra is already waiting inside the Convergence Arena—step through any of the four cardinal gates to face her.',
-      'Careful on the sand: you and Zephyra are two halves of one atomic being. If you collide directly, binding energy will detonate a hydrogen fusion blast!',
+      'Step through the West Tunnel for Dante’s damp locker room, or the East Tunnel for Zeferra’s clean white-lily suite—both open straight onto the 104-meter sand ring!',
+      'North down the civic boulevard stand The Rotunda of Four, the Energy Board’s Regulated Nuclear Source, and the Neutral Treaty Halls.',
     ],
   },
   {
     id: 'colosseum-sera',
     name: 'Wayfinder Sera',
-    role: 'Highway Scout',
+    role: 'Express Highway Scout',
     realm: 'colosseum',
-    realmLabel: 'Battle Colosseum · World Crossroads',
+    realmLabel: 'Neutral Center · Express Crossroads',
     accentHex: '#f0b85a',
     cloakColor: '#364d47',
     tunicColor: '#efe7d6',
     trimColor: '#e8c170',
     speed: 4.9,
-    startNode: 3,
+    startNode: 4,
     lines: [
-      'Four grand regional highways fan out from the Battle Colosseum ring toward The Citadel, The Hive, The Collective, and Air Dominion.',
-      'Far across the southwest sea lies Genesis Seam Island—use your Hover Bike or press 6 to visit the secluded sanctuary of the Twin Obelisks.',
+      'All four nations now span a massive 4x frontier—press F for your Hover Bike and hold Shift for Hyper-Boost (936 km/h) or ride the express highway grind rails!',
+      'Or open the World Atlas (M) to fast-travel straight into any Season 1–4 story location or toggle the Live Story State.',
     ],
   },
-
-  // --- GENESIS SEAM ISLAND (DISTANT OCEAN SANCTUARY) ---
   {
     id: 'seam-lyra',
     name: 'Archivist Lyra',
     role: 'Genesis Seam Keeper',
     realm: 'seam',
-    realmLabel: 'Genesis Seam Island · Atomic Layer',
+    realmLabel: 'Genesis Seam Island · Outer Sea',
     accentHex: '#e8c170',
     cloakColor: '#2d3b54',
     tunicColor: '#f3ede0',
@@ -218,52 +411,16 @@ const NPC_DEFINITIONS: NpcDefinition[] = [
     speed: 4.4,
     startNode: 0,
     lines: [
-      'You made it across the outer sea, Dante. This distant island is the Genesis Seam—not a fifth nation, but the quiet atomic hinge beyond all four Pillars.',
-      'These twin leaning obelisks honor you and Zephyra—two halves of one being held together by binding energy, igniting hydrogen fusion.',
-    ],
-  },
-  {
-    id: 'seam-orin',
-    name: 'Chronicler Orin',
-    role: 'Keeper of the Two Myths',
-    realm: 'seam',
-    realmLabel: 'Genesis Seam Island · Atomic Layer',
-    accentHex: '#e8c170',
-    cloakColor: '#4a3d2f',
-    tunicColor: '#ece4d2',
-    trimColor: '#78c6f7',
-    speed: 4.1,
-    startNode: 8,
-    lines: [
-      'Take care never to confuse Dante and Zephyra’s binding energy with Air Dominion’s sacred entanglement rite—two very different forces in BANQ canon.',
-      'Our island archives preserve both origin chronicles separately: the Fracture of the First Atom, and the Fourfold Convergence of the Pillars.',
-    ],
-  },
-
-  // --- THE CITADEL (EARTH / BLOCKCHAIN) ---
-  {
-    id: 'citadel-kaelen',
-    name: 'Auditor Kaelen',
-    role: 'Ledger Consensus Inspector',
-    realm: 'citadel',
-    realmLabel: 'The Citadel · Earth / Blockchain',
-    accentHex: '#d9a441',
-    cloakColor: '#8f4732',
-    tunicColor: '#efe3c8',
-    trimColor: '#dfb053',
-    speed: 4.5,
-    startNode: 16,
-    lines: [
-      'Every terrace of The Citadel is a finalized block sealed in travertine stone. Once a street is laid here, no storm can rewrite it.',
-      'Look up to The Merkle Root at the summit—every gilded chain-bridge and validator spire in the metropolis hashes back to that crystal lattice.',
+      'You crossed the outer sea to the secluded Genesis Seam Island—not a fifth nation, but the quiet atomic hinge honoring Dante and Zeferra.',
+      'Their bond is binding energy igniting hydrogen fusion, distinct from Air Nation’s sacred entanglement rite.',
     ],
   },
   {
     id: 'citadel-nix',
     name: 'Spore-Whisperer Nix',
-    role: 'Underground Scout',
+    role: 'Mycelium Vault Scout',
     realm: 'citadel',
-    realmLabel: 'The Citadel · Earth / Blockchain',
+    realmLabel: 'Earth Nation · Near Ledger Gates',
     accentHex: '#c084fc',
     cloakColor: '#39284f',
     tunicColor: '#dcd2e8',
@@ -271,52 +428,16 @@ const NPC_DEFINITIONS: NpcDefinition[] = [
     speed: 4.3,
     startNode: 17,
     lines: [
-      'Psst—hear that faint 140 BPM bass vibrating right through your boots? The surface auditors pretend it is just geological settling.',
-      'Follow the glowing violet shelf-mushrooms to the ajar iron vault grate just ahead on the terrace. Press G at the grate to slip down into the Mycelium Rave.',
+      'Psst—hear that 140 BPM acid-house bass rattling beneath the moss-stone terraces? Follow the violet mushrooms to the ajar iron vault right here.',
+      'Press G at the glowing grate to slip down into the Underground Mycelium Rave beneath Earth Nation!',
     ],
   },
-  {
-    id: 'citadel-talia',
-    name: 'Mint-Keeper Talia',
-    role: 'Consensus Hall Architect',
-    realm: 'citadel',
-    realmLabel: 'The Citadel · Earth / Blockchain',
-    accentHex: '#d9a441',
-    cloakColor: '#434d5c',
-    tunicColor: '#f2e6cf',
-    trimColor: '#f5b942',
-    speed: 4.6,
-    startNode: 1,
-    lines: [
-      'In the Earth Pillar, Blockchain is both our geography and our elemental craft. Our buildings literally interlock like forged chain links.',
-      'Our stepped Consensus Mint Halls balance weight across three stone vaults so the whole terraced city breathes in harmony.',
-    ],
-  },
-  {
-    id: 'citadel-vor',
-    name: 'Master Mason Vor',
-    role: 'Validator Clock-Spire Tender',
-    realm: 'citadel',
-    realmLabel: 'The Citadel · Earth / Blockchain',
-    accentHex: '#d9a441',
-    cloakColor: '#5c3c2e',
-    tunicColor: '#e8dbc0',
-    trimColor: '#dfb053',
-    speed: 4.0,
-    startNode: 5,
-    lines: [
-      'Watch those rotating amber rings atop our Validator Clock-Spires. Every full turn verifies another block of Citadel infrastructure.',
-      'When the late-afternoon sun hits the cypress promenades, there is no steadier ground in all of BANQ.',
-    ],
-  },
-
-  // --- THE HIVE (FIRE / AI) ---
   {
     id: 'hive-raze',
     name: 'Synapse-Smith Raze',
     role: 'Geothermal Grid Engineer',
     realm: 'hive',
-    realmLabel: 'The Hive · Fire / AI',
+    realmLabel: 'Fire Nation · The Hive',
     accentHex: '#f06436',
     cloakColor: '#24222b',
     tunicColor: '#3d343a',
@@ -324,52 +445,16 @@ const NPC_DEFINITIONS: NpcDefinition[] = [
     speed: 5.0,
     startNode: 16,
     lines: [
-      'Welcome to the obsidian slopes of The Hive. Every neural compute spire you see draws raw geothermal heat straight from the volcanic caldera.',
-      'Down in the crater hangs The Core—a colossal gyro-reactor turning magma thermal gradients into living artificial intelligence.',
+      'You’re standing in Low Ward—just past Coil Street Bakery and the climbable Tannery Roof. Climb uphill to see how the Upper Fire-Houses live.',
+      'Beyond the volcanic Geothermal Honeycomb Caldera sits the cold blue-white AI Hive Server Facility.',
     ],
   },
-  {
-    id: 'hive-nyra',
-    name: 'Hex-Scholar Nyra',
-    role: 'Swarm Inference Analyst',
-    realm: 'hive',
-    realmLabel: 'The Hive · Fire / AI',
-    accentHex: '#f06436',
-    cloakColor: '#331d21',
-    tunicColor: '#4b3b40',
-    trimColor: '#ffa84c',
-    speed: 4.7,
-    startNode: 1,
-    lines: [
-      'Hexagonal geometry packs maximum neural density per square meter of volcanic basalt—just like a living honeycomb fueled by fire.',
-      'Those glowing amber fiber gantries overhead carry trillions of parallel thoughts between our cooling stacks and inference domes.',
-    ],
-  },
-  {
-    id: 'hive-vex',
-    name: 'Caldera Tuner Vex',
-    role: 'Cooling Stack Operator',
-    realm: 'hive',
-    realmLabel: 'The Hive · Fire / AI',
-    accentHex: '#f06436',
-    cloakColor: '#1f232e',
-    tunicColor: '#3a343b',
-    trimColor: '#f06436',
-    speed: 4.5,
-    startNode: 5,
-    lines: [
-      'If the synaptic cooling rotors ever stopped spinning, the entire caldera rim would glow white-hot before midnight.',
-      'Outsiders hear our forge percussion and think of war, but to Hive citizens it is the heartbeat of a city thinking in unison.',
-    ],
-  },
-
-  // --- THE COLLECTIVE (WATER / NANOTECH) ---
   {
     id: 'collective-mira',
     name: 'Swarm-Sculptor Mira',
     role: 'Nanite Fluid Architect',
     realm: 'collective',
-    realmLabel: 'The Collective · Water / Nanotech',
+    realmLabel: 'Water Nation · The Collective',
     accentHex: '#2ec4b6',
     cloakColor: '#18424d',
     tunicColor: '#d9f4f2',
@@ -377,52 +462,16 @@ const NPC_DEFINITIONS: NpcDefinition[] = [
     speed: 4.6,
     startNode: 16,
     lines: [
-      'Step lightly on the pearl hydro-concourses! The entire Collective rests below sea level inside the shimmering basin of Nanobot Lake.',
-      'Our hydro-fabricator domes are never truly finished—microscopic nanite swarms continuously repair, reshape, and polish every curved shell.',
+      'Follow the pearl hydro-concourses across our sunken Nanobot Sea—the Water Hospital sits right on the northeast shore terrace.',
+      'South of the lake are the Rationed Water Markets and their metered cisterns; west stands the brutalist Cadet Corps HQ.',
     ],
   },
-  {
-    id: 'collective-fen',
-    name: 'Hydro-Weaver Fen',
-    role: 'Swarm Nexus Maintainer',
-    realm: 'collective',
-    realmLabel: 'The Collective · Water / Nanotech',
-    accentHex: '#2ec4b6',
-    cloakColor: '#1e3545',
-    tunicColor: '#cdeae8',
-    trimColor: '#2ec4b6',
-    speed: 4.4,
-    startNode: 2,
-    lines: [
-      'See those orbiting silver drones circling The Swarm Nexus at the center of the lake? They coordinate billions of submerged nanobots below the ripples.',
-      'Where The Citadel trusts immutable stone, we trust fluidity—architecture that adapts like water to any crisis.',
-    ],
-  },
-  {
-    id: 'collective-coral',
-    name: 'Basin Keeper Coral',
-    role: 'Bio-Filtration Steward',
-    realm: 'collective',
-    realmLabel: 'The Collective · Water / Nanotech',
-    accentHex: '#2ec4b6',
-    cloakColor: '#134e4a',
-    tunicColor: '#e2f7f5',
-    trimColor: '#5eead4',
-    speed: 4.2,
-    startNode: 5,
-    lines: [
-      'At twilight, the bioluminescence in Nanobot Lake reflects off the pearl arches like liquid starlight.',
-      'If you skim across the surface on your Hover Bike, the lake nanites actually ripple in harmonic resonance beneath your repulsors.',
-    ],
-  },
-
-  // --- AIR DOMINION (AIR / QUANTUM) ---
   {
     id: 'air-zephyr',
     name: 'Phase-Navigator Zephyr',
     role: 'Plateau Skyway Warden',
     realm: 'air',
-    realmLabel: 'Air Dominion · Air / Quantum',
+    realmLabel: 'Air Nation · High Plateau',
     accentHex: '#6cb8f5',
     cloakColor: '#284a70',
     tunicColor: '#f5f8fc',
@@ -430,46 +479,12 @@ const NPC_DEFINITIONS: NpcDefinition[] = [
     speed: 4.9,
     startNode: 16,
     lines: [
-      'Breathe deep—you stand forty-four meters above the lowlands on the wind-carved chalk plateau of Air Dominion.',
-      'Those eighteen floating sky-isles along our cliff rim stay suspended by quantum phase anchoring tuned to The Entanglement Spire.',
-    ],
-  },
-  {
-    id: 'air-aelia',
-    name: 'Wind-Harpist Aelia',
-    role: 'Entanglement Rite Cantor',
-    realm: 'air',
-    realmLabel: 'Air Dominion · Air / Quantum',
-    accentHex: '#6cb8f5',
-    cloakColor: '#3b5278',
-    tunicColor: '#eef4fb',
-    trimColor: '#a8dcff',
-    speed: 4.3,
-    startNode: 2,
-    lines: [
-      'Here in Air Dominion, quantum entanglement is also our sacred marriage rite—two minds harmonized so distance can never divide them.',
-      'Listen closely when the jet streams pass through our turbine wind-harps; every chord carries across the clouds.',
-    ],
-  },
-  {
-    id: 'air-cael',
-    name: 'Sky-Monk Cael',
-    role: 'Superposition Observatory Keeper',
-    realm: 'air',
-    realmLabel: 'Air Dominion · Air / Quantum',
-    accentHex: '#6cb8f5',
-    cloakColor: '#1f3654',
-    tunicColor: '#f2f6fb',
-    trimColor: '#6cb8f5',
-    speed: 4.5,
-    startNode: 5,
-    lines: [
-      'From the edge of this plateau, you can leap into the updrafts and hold Space to glide on wind-wings—or soar straight into the clouds on your Hover Bike.',
-      'Our rotating superposition observatories map probability currents linking all four Pillars of BANQ.',
+      'Welcome to Air Nation’s bright alabaster plateau! Explore the Noble Family House gala hall, Zeferra’s mirrored Dance Studio, and the Founding Night Recital Hall.',
+      'North on the cliff rim stands Air Parliament, ringed by twenty-two floating sky-isles.',
     ],
   },
 
-  // --- UNDERGROUND MYCELIUM RAVE (SUB-CAVERN BENEATH THE CITADEL) ---
+  // --- UNDERGROUND MYCELIUM RAVE (SUB-CAVERN BENEATH EARTH NATION) ---
   {
     id: 'rave-sporica',
     name: 'DJ Sporica',
@@ -483,7 +498,7 @@ const NPC_DEFINITIONS: NpcDefinition[] = [
     speed: 3.9,
     startNode: 2,
     lines: [
-      'You found the secret vault! Down here beneath The Citadel’s immutable stone, the ancient mycelium root network runs at 140 BPM pure acid house.',
+      'You found the secret vault beneath Earth Nation! Down here the ancient mycelium root network runs at 140 BPM pure acid house.',
       'Press B anytime inside the cavern to drop into Dance Mode—the mushroom canopies and floor veins pulse right off the live bassline!',
     ],
   },
@@ -500,25 +515,8 @@ const NPC_DEFINITIONS: NpcDefinition[] = [
     speed: 3.6,
     startNode: 8,
     lines: [
-      'The Citadel’s founders built their blockchain terraces right on top of this bioluminescent fungal network—without realizing mycelium was nature’s first distributed ledger.',
-      'Every bass drop sends electrical signals pulsing through the floor veins all the way out to the cypress roots above.',
-    ],
-  },
-  {
-    id: 'rave-loom',
-    name: 'Acid-Weaver Loom',
-    role: 'Subterranean Light Sculptor',
-    realm: 'mycelium-rave',
-    realmLabel: 'Underground Mycelium Rave · 140 BPM',
-    accentHex: '#f43f8e',
-    cloakColor: '#36132b',
-    tunicColor: '#591c47',
-    trimColor: '#f43f8e',
-    speed: 3.8,
-    startNode: 5,
-    lines: [
-      'Watch the Mother Cap arching over the Sound Altar—its gills absorb the 303 acid squelch and scatter cyan and magenta spores across the dome.',
-      'Whenever you are ready for daylight again, just step through the golden root archway on the southwest rim and press G.',
+      'Earth Nation’s founders built In-Forrest and the Merkle Root right over this fungal network—mycelium was nature’s first distributed ledger.',
+      'Step through the golden root archway on the southwest rim and press G whenever you’re ready for daylight.',
     ],
   },
 ];
@@ -529,18 +527,12 @@ function npcGroundY(realm: NpcRealm, x: number, z: number): number {
     return MYCELIUM_CAVERN_CENTER.y + (d < 12.2 ? 1.4 : 0);
   }
   if (realm === 'collective') {
-    // Elevated hydro-concourses hover cleanly at WATER_LEVEL + 1.85 over Nanobot Lake
     const g = groundHeightAt(x, z);
     return Math.max(g, WATER_LEVEL + 1.85);
   }
   return Math.max(groundHeightAt(x, z), WATER_LEVEL + 0.15);
 }
 
-/**
- * Manages pathfinding NPCs across all 5 BANQ regions + Underground Mycelium Rave,
- * moving smoothly along connected street/plaza waypoint graphs and triggering
- * proximity lore dialog boxes when the player approaches.
- */
 export class WorldNpcManager {
   public readonly surfaceGroup = new THREE.Group();
   public readonly cavernGroup = new THREE.Group();
@@ -548,12 +540,12 @@ export class WorldNpcManager {
   private readonly npcs: LiveNpc[] = [];
   private activeDialogId: string | null = null;
   private dismissedNpcId: string | null = null;
+  private storyState: StoryStateId = 's1_semifinals';
 
   constructor(textures: ProceduralTextures, painterly: PainterlyUniforms) {
     this.surfaceGroup.name = 'BanqSurfaceNPCs';
     this.cavernGroup.name = 'BanqCavernNPCs';
 
-    // Shared geometries across all 19 composite NPCs for minimal GPU memory overhead
     const bootGeo = new THREE.CapsuleGeometry(0.13, 0.3, 4, 6);
     const armGeo = new THREE.CapsuleGeometry(0.1, 0.42, 4, 6);
     const torsoGeo = new THREE.CylinderGeometry(0.28, 0.42, 0.92, 9);
@@ -561,7 +553,6 @@ export class WorldNpcManager {
     const headGeo = new THREE.SphereGeometry(0.26, 12, 10);
     const beaconGeo = new THREE.OctahedronGeometry(0.22, 0);
 
-    // Region-specific headwear geometries
     const citadelHoodGeo = new THREE.ConeGeometry(0.46, 0.34, 6);
     const hiveHelmGeo = new THREE.CylinderGeometry(0.3, 0.34, 0.36, 6);
     const collectiveHaloGeo = new THREE.TorusGeometry(0.38, 0.045, 6, 16);
@@ -572,6 +563,8 @@ export class WorldNpcManager {
     for (const def of NPC_DEFINITIONS) {
       const graph = REGION_GRAPHS[def.realm];
       const startNode = graph[def.startNode] ?? graph[0];
+      const sx = def.fixedPos ? def.fixedPos[0] : startNode.x;
+      const sz = def.fixedPos ? def.fixedPos[1] : startNode.z;
       const nextNodeIdx = startNode.neighbors[0] ?? 0;
 
       const isCavern = def.realm === 'mycelium-rave';
@@ -605,38 +598,30 @@ export class WorldNpcManager {
       const bodyGroup = new THREE.Group();
       root.add(bodyGroup);
 
-      // 1 & 2. Articulated boots
       const leftBoot = new THREE.Mesh(bootGeo, bootMat);
       leftBoot.position.set(-0.18, 0.28, 0);
       leftBoot.castShadow = !isCavern;
-
       const rightBoot = new THREE.Mesh(bootGeo, bootMat);
       rightBoot.position.set(0.18, 0.28, 0);
       rightBoot.castShadow = !isCavern;
 
-      // 3 & 4. Articulated arms
       const leftArm = new THREE.Mesh(armGeo, cloakMat);
       leftArm.position.set(-0.44, 1.05, 0);
       leftArm.rotation.z = 0.14;
-
       const rightArm = new THREE.Mesh(armGeo, cloakMat);
       rightArm.position.set(0.44, 1.05, 0);
       rightArm.rotation.z = -0.14;
 
-      // 5. Tunic + layered cloak mantle + head
       const torso = new THREE.Mesh(torsoGeo, tunicMat);
       torso.position.y = 0.96;
       torso.castShadow = !isCavern;
-
       const cloak = new THREE.Mesh(cloakGeo, cloakMat);
       cloak.position.y = 1.12;
       cloak.castShadow = !isCavern;
-
       const head = new THREE.Mesh(headGeo, tunicMat);
       head.position.y = 1.7;
       head.castShadow = !isCavern;
 
-      // 6. Distinct region-themed crest / headwear / tech collar
       const collar = new THREE.Mesh(new THREE.TorusGeometry(0.3, 0.065, 6, 14), trimMat);
       collar.rotation.x = Math.PI / 2;
       collar.position.y = 1.46;
@@ -659,7 +644,6 @@ export class WorldNpcManager {
         headwear.position.y = 1.94;
       }
 
-      // 7. Subtle floating conversation beacon diamond (visible when nearby)
       const beacon = new THREE.Mesh(
         beaconGeo,
         new THREE.MeshBasicMaterial({ color: def.accentHex }),
@@ -680,8 +664,8 @@ export class WorldNpcManager {
       );
       root.add(beacon, createContactShadow(0.82, textures.contactShadow, 0.42));
 
-      const y = npcGroundY(def.realm, startNode.x, startNode.z);
-      root.position.set(startNode.x, y, startNode.z);
+      const y = npcGroundY(def.realm, sx, sz);
+      root.position.set(sx, y, sz);
 
       if (isCavern) {
         this.cavernGroup.add(root);
@@ -699,9 +683,9 @@ export class WorldNpcManager {
         leftArm,
         rightArm,
         beacon,
-        x: startNode.x,
+        x: sx,
         y,
-        z: startNode.z,
+        z: sz,
         yaw: 0,
         currentNode: def.startNode,
         prevNode: def.startNode,
@@ -711,6 +695,11 @@ export class WorldNpcManager {
         isTalking: false,
       });
     }
+  }
+
+  public setStoryState(state: StoryStateId): void {
+    this.storyState = state;
+    this.dismissedNpcId = null;
   }
 
   public dismissCurrentDialog(): void {
@@ -729,7 +718,7 @@ export class WorldNpcManager {
   ): ActiveNpcDialog | null {
     const safeDt = Math.min(dt, 0.05);
     let closestNpc: LiveNpc | null = null;
-    let closestDist = 9.5; // Auto-trigger conversation range
+    let closestDist = 10.5;
 
     for (let i = 0; i < this.npcs.length; i++) {
       const npc = this.npcs[i];
@@ -740,16 +729,15 @@ export class WorldNpcManager {
       }
 
       const distToPlayer = Math.hypot(playerPos.x - npc.x, playerPos.z - npc.z);
-      const isNear = distToPlayer < 9.5;
-      const isWithinBeaconRange = distToPlayer < 26;
+      const isNear = distToPlayer < 10.5;
+      const isWithinBeaconRange = distToPlayer < 32;
 
       if (isNear && distToPlayer < closestDist) {
         closestDist = distToPlayer;
         closestNpc = npc;
       }
 
-      // Reset dismissed flag once the player walks away from that NPC
-      if (this.dismissedNpcId === npc.def.id && distToPlayer > 13.5) {
+      if (this.dismissedNpcId === npc.def.id && distToPlayer > 14.5) {
         this.dismissedNpcId = null;
       }
 
@@ -758,20 +746,19 @@ export class WorldNpcManager {
       if (isWithinBeaconRange) {
         npc.beacon.position.y = 2.65 + Math.sin(elapsed * 3.8 + i) * 0.14;
         npc.beacon.rotation.y = elapsed * 2.2;
-        const bScale = isNear ? 1.25 : 0.85;
-        npc.beacon.scale.setScalar(bScale);
+        npc.beacon.scale.setScalar(isNear ? 1.28 : 0.88);
       }
 
-      if (isNear) {
-        // Pause patrolling and smoothly turn to face the approaching player
-        const desiredYaw = Math.atan2(playerPos.x - npc.x, playerPos.z - npc.z);
-        const diff = Math.atan2(
-          Math.sin(desiredYaw - npc.yaw),
-          Math.cos(desiredYaw - npc.yaw),
-        );
-        npc.yaw += diff * (1 - Math.exp(-7.5 * safeDt));
+      if (isNear || npc.def.stationary) {
+        if (isNear) {
+          const desiredYaw = Math.atan2(playerPos.x - npc.x, playerPos.z - npc.z);
+          const diff = Math.atan2(
+            Math.sin(desiredYaw - npc.yaw),
+            Math.cos(desiredYaw - npc.yaw),
+          );
+          npc.yaw += diff * (1 - Math.exp(-7.5 * safeDt));
+        }
 
-        // Gentle idle / cavern groove while conversing
         npc.leftBoot.position.z = THREE.MathUtils.damp(npc.leftBoot.position.z, 0, 10, safeDt);
         npc.rightBoot.position.z = THREE.MathUtils.damp(npc.rightBoot.position.z, 0, 10, safeDt);
         if (isCavernNpc) {
@@ -779,7 +766,7 @@ export class WorldNpcManager {
           npc.leftArm.rotation.x = -0.35 - Math.sin(ravePulse.phase * Math.PI) * 0.3;
           npc.rightArm.rotation.x = -0.35 + Math.sin(ravePulse.phase * Math.PI) * 0.3;
         } else {
-          npc.bodyGroup.position.y = Math.sin(elapsed * 2.4 + i) * 0.03;
+          npc.bodyGroup.position.y = Math.sin(elapsed * 2.2 + i) * 0.03;
           npc.leftArm.rotation.x = THREE.MathUtils.damp(npc.leftArm.rotation.x, 0, 8, safeDt);
           npc.rightArm.rotation.x = THREE.MathUtils.damp(npc.rightArm.rotation.x, 0, 8, safeDt);
         }
@@ -797,14 +784,12 @@ export class WorldNpcManager {
           npc.rightArm.rotation.x = THREE.MathUtils.damp(npc.rightArm.rotation.x, 0, 8, safeDt);
         }
       } else {
-        // Advance along pathfinding waypoint graph
         const target = npc.graph[npc.targetNode];
         const dx = target.x - npc.x;
         const dz = target.z - npc.z;
         const dist = Math.hypot(dx, dz);
 
-        if (dist < 1.35) {
-          // Arrived at node: pick next connected waypoint (avoid immediate backtrack when alternatives exist)
+        if (dist < 1.5) {
           const neighbors = target.neighbors;
           const forwardChoices = neighbors.filter((n) => n !== npc.currentNode);
           const pool = forwardChoices.length > 0 ? forwardChoices : neighbors;
@@ -829,7 +814,6 @@ export class WorldNpcManager {
           );
           npc.yaw += diff * (1 - Math.exp(-8.5 * safeDt));
 
-          // Articulated walk stride + cavern beat groove
           npc.walkCycle += safeDt * npc.def.speed * 1.45;
           const stride = Math.sin(npc.walkCycle);
           npc.leftBoot.position.z = stride * 0.24;
@@ -848,13 +832,15 @@ export class WorldNpcManager {
 
     if (closestNpc && closestNpc.def.id !== this.dismissedNpcId) {
       this.activeDialogId = closestNpc.def.id;
+      const activeLines =
+        closestNpc.def.storyLines?.[this.storyState] ?? closestNpc.def.lines;
       return {
         npcId: closestNpc.def.id,
         name: closestNpc.def.name,
         role: closestNpc.def.role,
         realmLabel: closestNpc.def.realmLabel,
         accentHex: closestNpc.def.accentHex,
-        lines: closestNpc.def.lines,
+        lines: activeLines,
       };
     }
 
