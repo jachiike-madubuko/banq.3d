@@ -1,0 +1,6 @@
+{
+  "name": "BANQ 3D World",
+  "description": "Explorable painterly 3D world for the BANQ manga spanning The Citadel, The Hive, The Collective, Air Dominion, and the Central Genesis Seam.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
