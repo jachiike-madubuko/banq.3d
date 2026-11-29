@@ -32,6 +32,7 @@ import { GameModals } from './components/GameModals';
 import { MusicStudioDrawer } from './components/MusicStudioDrawer';
 import { NpcDialogBox } from './components/NpcDialogBox';
 import { TitleScreen } from './components/TitleScreen';
+import { TrickComboOverlay } from './components/TrickComboOverlay';
 import { WorldAtlasDrawer } from './components/WorldAtlasDrawer';
 import { GeneratedRegionTrack } from './world/audio';
 import { CharacterId, ElementStanceId } from './world/combatTypes';
@@ -85,9 +86,15 @@ const INITIAL_HUD: HudSnapshot = {
     bestCombo: 0,
     pendingComboPoints: 0,
     comboMultiplier: 1,
+    comboTier: 1,
+    comboDamageMult: 1,
+    comboGraceRatio: 0,
+    comboSource: 'gear',
     currentTrickLabel: '',
     trickFeed: [],
     comboBankedFlash: 0,
+    squadName: 'WEST TUNNEL SQUAD',
+    squadMembers: [],
     trialActive: false,
     bossArenaActive: false,
     bossLockOn: true,
@@ -296,6 +303,15 @@ export default function App() {
           selectedStarter={selectedStarter}
           onSelectStarter={handleSelectStarter}
           onEnterWorld={handleEnterWorld}
+        />
+      )}
+
+      {/* Live Trick Combo Overlay (Active during Rail Grinds, Flips, & Hover Bike Aerials in both Modes) */}
+      {isPlaying && (
+        <TrickComboOverlay
+          combat={hud.combat}
+          ridingBike={hud.ridingBike}
+          inBossArenaMode={inBossArenaMode}
         />
       )}
 
@@ -703,6 +719,9 @@ export default function App() {
             onTeleport={handleTeleportRegion}
             onSetStoryState={handleSetStoryState}
             onTeleportLocation={handleTeleportStoryLocation}
+            onReloadGlbs={() =>
+              engineRef.current ? engineRef.current.reloadOptionalGlbs() : Promise.resolve(0)
+            }
           />
           <MusicStudioDrawer
             open={musicOpen}

@@ -8,6 +8,7 @@ import {
   Shield,
   Sparkles,
   Swords,
+  Users,
   Wind,
   Zap,
 } from 'lucide-react';
@@ -147,8 +148,6 @@ export function BossArenaMode({
     combat.railBoostActive ||
     combat.rideState === 'grinding' ||
     combat.rideState === 'wallriding';
-  const showCombo =
-    combat.pendingComboPoints > 0 || combat.currentTrickLabel.length > 0;
 
   const rangeLabel =
     boss.rangeBand === 'melee'
@@ -313,23 +312,6 @@ export function BossArenaMode({
             </p>
           </div>
         )}
-
-        {/* Live Rail/Wall Trick Combo Multiplier */}
-        {showCombo && (
-          <div className="inline-flex items-baseline gap-2.5 rounded-lg bg-[#0d111a]/90 border border-white/15 px-3.5 py-1">
-            <span
-              className="font-display text-xs sm:text-sm font-bold tracking-wider uppercase whitespace-nowrap"
-              style={{ color: activeElem.colorHex }}
-            >
-              {combat.currentTrickLabel || 'TRICK CHAIN'}
-            </span>
-            {combat.pendingComboPoints > 0 && (
-              <span className="font-mono-tabular text-xs font-bold text-[#f7f3ea] whitespace-nowrap">
-                {combat.pendingComboPoints.toLocaleString()} ×{combat.comboMultiplier}
-              </span>
-            )}
-          </div>
-        )}
       </div>
 
       {/* BOTTOM-LEFT: Active Fighter, Switch, Stances, HP, Fusion & Rail Supercharge */}
@@ -429,6 +411,48 @@ export function BossArenaMode({
               />
             </div>
           </div>
+
+          {/* Canon 3-Person Squad Support Strip */}
+          {combat.squadMembers.length > 0 && (
+            <div className="pt-2 border-t border-white/10 space-y-1.5">
+              <div className="flex items-center justify-between text-[10px] font-mono-tabular">
+                <span className="inline-flex items-center gap-1 text-[#aeb6c7] uppercase tracking-wider">
+                  <Users className="w-3 h-3 text-[#e8b84b]" />
+                  {combat.squadName}
+                </span>
+                <span className="text-[#7c8599]">SUPPORT</span>
+              </div>
+              <div className="grid grid-cols-2 gap-1.5">
+                {combat.squadMembers.map((ally) => (
+                  <div
+                    key={ally.id}
+                    className="rounded-md bg-[#121824] border px-2 py-1"
+                    style={{
+                      borderColor: ally.activeFlash
+                        ? `${ally.colorHex}aa`
+                        : 'rgba(255,255,255,0.08)',
+                    }}
+                  >
+                    <div className="flex items-center justify-between gap-1">
+                      <span className="text-[11px] font-medium text-[#f1f4fa] truncate">
+                        {ally.name}
+                      </span>
+                      <span
+                        className="w-1.5 h-1.5 rounded-full shrink-0"
+                        style={{ backgroundColor: ally.colorHex }}
+                      />
+                    </div>
+                    <p
+                      className="font-mono-tabular text-[9px] uppercase tracking-wider truncate mt-0.5"
+                      style={{ color: ally.activeFlash ? ally.colorHex : '#8892a6' }}
+                    >
+                      {ally.statusLabel}
+                    </p>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
       </div>
 

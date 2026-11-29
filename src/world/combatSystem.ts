@@ -3,8 +3,12 @@ import {
   BossHudInfo,
   BossStageMarker,
   CharacterId,
+  comboDamageMultiplier,
   ELEMENT_CONFIGS,
   ElementStanceId,
+  getTrickTier,
+  getTrickTierAccentHex,
+  TrickTier,
 } from './combatTypes';
 import { clamp, mulberry32 } from './noise';
 import { applyPainterlyUplift, createContactShadow, PainterlyUniforms } from './painterly';
@@ -84,6 +88,8 @@ interface PooledProjectile {
   age: number;
   maxAge: number;
   damage: number;
+  comboTier: TrickTier;
+  damageMult: number;
   radius: number;
   homing: boolean;
   slowTarget: boolean;
@@ -105,9 +111,25 @@ interface PooledShockRing {
   mat: THREE.MeshBasicMaterial;
 }
 
-const MAX_PARTICLES = 420;
+interface PooledDamageNumber {
+  active: boolean;
+  age: number;
+  duration: number;
+  baseScaleX: number;
+  baseScaleY: number;
+  pos: THREE.Vector3;
+  vel: THREE.Vector3;
+  sprite: THREE.Sprite;
+  mat: THREE.SpriteMaterial;
+  canvas: HTMLCanvasElement;
+  ctx: CanvasRenderingContext2D;
+  texture: THREE.CanvasTexture;
+}
+
+const MAX_PARTICLES = 480;
 const MAX_PROJECTILES = 36;
-const MAX_RINGS = 14;
+const MAX_RINGS = 16;
+const MAX_DAMAGE_NUMBERS = 28;
 
 const _v1 = new THREE.Vector3();
 const _v2 = new THREE.Vector3();
@@ -158,9 +180,11 @@ export class BanqCombatSystem {
   private readonly particleGeo: THREE.BufferGeometry;
   private readonly particlePoints: THREE.Points;
 
-  // Pooled projectiles & shockwave rings
+  // Pooled projectiles, shockwave rings & 3D floating damage numbers
   private readonly projectiles: PooledProjectile[] = [];
   private readonly rings: PooledShockRing[] = [];
+  private readonly damageNumbers: PooledDamageNumber[] = [];
+  private dmgCursor = 0;
 
   // Reusable player melee arc slash
   private readonly slashMesh: THREE.Mesh;
@@ -227,12 +251,49 @@ export class BanqCombatSystem {
         age: 0,
         maxAge: 2.2,
         damage: 14,
+        comboTier: 1,
+        damageMult: 1,
         radius: 1.4,
         homing: false,
         slowTarget: false,
         pullTarget: false,
         mesh,
         mat,
+      });
+    }
+
+    // 2B. Pooled 3D Floating Damage Numbers (zero DOM churn, 60 FPS safe)
+    for (let i = 0; i < MAX_DAMAGE_NUMBERS; i++) {
+      const canvas = document.createElement('canvas');
+      canvas.width = 256;
+      canvas.height = 96;
+      const ctx = canvas.getContext('2d')!;
+      const texture = new THREE.CanvasTexture(canvas);
+      texture.colorSpace = THREE.SRGBColorSpace;
+      const mat = new THREE.SpriteMaterial({
+        map: texture,
+        transparent: true,
+        opacity: 0,
+        depthTest: false,
+        depthWrite: false,
+      });
+      const sprite = new THREE.Sprite(mat);
+      sprite.visible = false;
+      sprite.renderOrder = 55;
+      this.group.add(sprite);
+      this.damageNumbers.push({
+        active: false,
+        age: 0,
+        duration: 0.88,
+        baseScaleX: 3.4,
+        baseScaleY: 1.28,
+        pos: new THREE.Vector3(),
+        vel: new THREE.Vector3(),
+        sprite,
+        mat,
+        canvas,
+        ctx,
+        texture,
       });
     }
 
@@ -688,12 +749,92 @@ export class BanqCombatSystem {
     slot.mesh.visible = true;
   }
 
+  private spawnDamageNumber(
+    worldPos: THREE.Vector3,
+    dmg: number,
+    colorHex: string,
+    comboTier: TrickTier,
+    damageMult: number,
+    isStaggerBonus = false,
+  ): void {
+    const slot = this.damageNumbers[this.dmgCursor];
+    this.dmgCursor = (this.dmgCursor + 1) % MAX_DAMAGE_NUMBERS;
+
+    const { ctx, canvas } = slot;
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+    const boosted = comboTier >= 2 || damageMult > 1.2 || isStaggerBonus;
+    const fillCol =
+      comboTier >= 4
+        ? '#ffe08a'
+        : comboTier === 3
+          ? '#ffad5c'
+          : comboTier === 2
+            ? '#7ef0ff'
+            : isStaggerBonus
+              ? '#ffe08a'
+              : '#ffffff';
+    const strokeCol = comboTier >= 4 ? '#7a3b00' : comboTier === 3 ? '#5a1e04' : '#0b0f18';
+
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+
+    // Main bold damage numeral
+    const fontSize = comboTier >= 4 ? 54 : comboTier === 3 ? 48 : comboTier === 2 ? 44 : 38;
+    ctx.font = `900 ${fontSize}px "Space Grotesk", "Inter", system-ui, sans-serif`;
+    ctx.lineJoin = 'round';
+    ctx.lineWidth = boosted ? 9 : 7;
+    ctx.strokeStyle = strokeCol;
+    const mainText = `${dmg}`;
+    const numY = boosted ? 40 : 48;
+    ctx.strokeText(mainText, 128, numY);
+    ctx.fillStyle = fillCol;
+    ctx.fillText(mainText, 128, numY);
+
+    // Tier multiplier sub-tag when boosted (e.g. "T3 · ×1.95" or "APEX · ×2.50")
+    if (boosted) {
+      const tag =
+        comboTier >= 4
+          ? `APEX ×${damageMult.toFixed(2)}`
+          : damageMult > 1.05
+            ? `T${comboTier} ×${damageMult.toFixed(2)}`
+            : 'BREAK ×1.6';
+      ctx.font = '800 20px "JetBrains Mono", ui-monospace, monospace';
+      ctx.lineWidth = 5;
+      ctx.strokeStyle = '#090d16';
+      ctx.strokeText(tag, 128, 76);
+      ctx.fillStyle = comboTier >= 4 ? '#fff6d6' : colorHex;
+      ctx.fillText(tag, 128, 76);
+    }
+
+    slot.texture.needsUpdate = true;
+    slot.active = true;
+    slot.age = 0;
+    slot.duration = boosted ? 0.96 : 0.78;
+
+    const sizeMult = comboTier >= 4 ? 1.48 : comboTier === 3 ? 1.32 : comboTier === 2 ? 1.18 : 1.0;
+    slot.baseScaleX = 3.5 * sizeMult;
+    slot.baseScaleY = 1.32 * sizeMult;
+    slot.pos.set(
+      worldPos.x + (this.rand() - 0.5) * 1.4,
+      worldPos.y + 2.6 + this.rand() * 0.6,
+      worldPos.z + (this.rand() - 0.5) * 1.4,
+    );
+    slot.vel.set((this.rand() - 0.5) * 2.4, 3.6 + comboTier * 0.55, (this.rand() - 0.5) * 2.4);
+    slot.sprite.position.copy(slot.pos);
+    slot.sprite.scale.set(slot.baseScaleX * 0.5, slot.baseScaleY * 0.5, 1);
+    slot.mat.opacity = 1;
+    slot.sprite.visible = true;
+  }
+
   private spawnProjectile(opts: {
     fromPlayer: boolean;
     element: ElementStanceId;
     pos: THREE.Vector3;
     vel: THREE.Vector3;
     damage: number;
+    comboTier?: TrickTier;
+    damageMult?: number;
     radius: number;
     colorHex: string;
     homing?: boolean;
@@ -711,6 +852,8 @@ export class BanqCombatSystem {
     slot.age = 0;
     slot.maxAge = opts.maxAge ?? 2.4;
     slot.damage = opts.damage;
+    slot.comboTier = opts.comboTier ?? 1;
+    slot.damageMult = opts.damageMult ?? 1;
     slot.radius = opts.radius;
     slot.homing = Boolean(opts.homing);
     slot.slowTarget = Boolean(opts.slowTarget);
@@ -963,6 +1106,7 @@ export class BanqCombatSystem {
 
   /**
    * Player Primary Melee / Aerial Drop Slam (LMB / J).
+   * Directly scaled by hud.combat.comboDamageMult & comboTier!
    */
   public performPrimaryAttack(
     playerPos: THREE.Vector3,
@@ -970,16 +1114,21 @@ export class BanqCombatSystem {
     stance: ElementStanceId,
     isAirborne: boolean,
     comboMultiplier: number,
+    explicitDamageMult?: number,
+    explicitTier?: TrickTier,
   ): CombatEvents {
     const ev = this.blankEvents();
     const cfg = ELEMENT_CONFIGS[stance];
+    const comboTier = explicitTier ?? getTrickTier(comboMultiplier);
+    const multBoost = explicitDamageMult ?? comboDamageMultiplier(comboMultiplier);
+    const tierAccent = getTrickTierAccentHex(comboTier, cfg.colorHex);
     const fwdX = -Math.sin(playerYaw);
     const fwdZ = -Math.cos(playerYaw);
 
     this.slashComboStep = (this.slashComboStep + 1) % 3;
     this.slashTimer = this.slashDuration;
-    this.slashMat.color.set(cfg.colorHex);
-    this.slashMat.opacity = 0.92;
+    this.slashMat.color.set(comboTier >= 3 ? tierAccent : cfg.colorHex);
+    this.slashMat.opacity = 0.94;
     this.slashMesh.position.set(
       playerPos.x + fwdX * 1.4,
       playerPos.y + 1.25,
@@ -990,28 +1139,38 @@ export class BanqCombatSystem {
       playerYaw + (this.slashComboStep === 1 ? -0.4 : 0.4),
       0,
     );
-    const range = isAirborne ? 9.5 : 6.4;
-    this.slashMesh.scale.setScalar(isAirborne ? 1.55 : 1.15);
+    const range = (isAirborne ? 9.5 : 6.4) + (comboTier >= 3 ? 0.85 : 0);
+    this.slashMesh.scale.setScalar((isAirborne ? 1.55 : 1.15) * (1 + (comboTier - 1) * 0.1));
     this.slashMesh.visible = true;
 
     if (isAirborne) {
-      this.spawnShockRing(playerPos.x, playerPos.y + 0.3, playerPos.z, cfg.colorHex, 1.2, 10.5, 0.45);
-      this.emitSparks(playerPos.x, playerPos.y + 0.8, playerPos.z, 26, cfg.colorHex, 16, 6);
+      this.spawnShockRing(playerPos.x, playerPos.y + 0.3, playerPos.z, tierAccent, 1.2, 10.5 + comboTier * 1.2, 0.48);
+      this.emitSparks(playerPos.x, playerPos.y + 0.8, playerPos.z, 26 + comboTier * 6, tierAccent, 16 + comboTier * 2, 6);
     } else {
       this.emitSparks(
         playerPos.x + fwdX * 2.5,
         playerPos.y + 1.3,
         playerPos.z + fwdZ * 2.5,
-        14,
+        14 + (comboTier - 1) * 6,
         cfg.colorHex,
-        12,
+        12 + comboTier * 1.5,
         3.5,
       );
     }
 
     const baseDmg = isAirborne ? 34 : this.slashComboStep === 2 ? 26 : 19;
-    const multBoost = 1 + (comboMultiplier - 1) * 0.14;
     const finalDmg = Math.round(baseDmg * multBoost);
+    if (comboTier >= 2) {
+      this.emitSparks(
+        playerPos.x + fwdX * 2.0,
+        playerPos.y + 1.35,
+        playerPos.z + fwdZ * 2.0,
+        10 + comboTier * 6,
+        tierAccent,
+        15 + comboTier * 2,
+        5,
+      );
+    }
 
     for (const enemy of this.enemies) {
       if (enemy.dead) continue;
@@ -1025,44 +1184,42 @@ export class BanqCombatSystem {
         if (dot < 0.05) continue;
       }
 
-      this.damageEnemy(enemy, finalDmg, dx, dz, isAirborne ? 18 : 11, stance, ev);
+      this.damageEnemy(enemy, finalDmg, dx, dz, isAirborne ? 18 : 11, stance, ev, 10, comboTier, multBoost);
     }
 
     if (ev.sfxHits > 0) {
-      ev.hitstopSec = isAirborne || this.slashComboStep === 2 ? 0.055 : 0.032;
-      ev.cameraShake = isAirborne ? 0.72 : 0.36;
-      ev.sfxHeavyHit = isAirborne || this.slashComboStep === 2;
+      ev.hitstopSec = isAirborne || this.slashComboStep === 2 || comboTier >= 3 ? 0.055 : 0.032;
+      ev.cameraShake = Math.max(ev.cameraShake, (isAirborne ? 0.72 : 0.36) + (comboTier - 1) * 0.14);
+      ev.sfxHeavyHit = isAirborne || this.slashComboStep === 2 || comboTier >= 3;
     }
 
     return ev;
   }
 
   /**
-   * Player Canon Element/Tech Skill (RMB / K):
-   * - Dante Fire/AI: Reasoning Flame Salvo (4 homing thermal seeker bolts)
-   * - Dante Water/Nano: Nanite Origami Wave (wide slowing living-mist burst + 3 spheres)
-   * - Zeferra Air/Quantum: Phase Collapse Vortex (pulling vacuum singularity + blades)
-   * - Zeferra Earth/Blockchain: Ledger Pillar Slam (5 stone blocks erupting forward + bastion shield)
+   * Player Canon Element/Tech Skill (RMB / K) — scaled directly by comboDamageMult & comboTier!
    */
   public performTechSkill(
     playerPos: THREE.Vector3,
     playerYaw: number,
     stance: ElementStanceId,
     comboMultiplier: number,
+    explicitDamageMult?: number,
+    explicitTier?: TrickTier,
   ): { events: CombatEvents; grantShieldSec: number; grantAirLift: number } {
     const ev = this.blankEvents();
     const cfg = ELEMENT_CONFIGS[stance];
+    const comboTier = explicitTier ?? getTrickTier(comboMultiplier);
+    const dmgScale = explicitDamageMult ?? comboDamageMultiplier(comboMultiplier);
     const fwdX = -Math.sin(playerYaw);
     const fwdZ = -Math.cos(playerYaw);
     const rightX = Math.cos(playerYaw);
     const rightZ = -Math.sin(playerYaw);
-    const dmgScale = 1 + (comboMultiplier - 1) * 0.15;
 
     let grantShieldSec = 0;
     let grantAirLift = 0;
 
     if (stance === 'fire_ai') {
-      // 4 branching AI-homing thermal bolts
       for (let i = 0; i < 4; i++) {
         const spread = (i - 1.5) * 0.28;
         const dirX = fwdX * Math.cos(spread) - fwdZ * Math.sin(spread);
@@ -1077,18 +1234,19 @@ export class BanqCombatSystem {
           ),
           vel: new THREE.Vector3(dirX * 34, 1.8, dirZ * 34),
           damage: Math.round(24 * dmgScale),
+          comboTier,
+          damageMult: dmgScale,
           radius: 1.7,
-          colorHex: cfg.colorHex,
+          colorHex: comboTier >= 4 ? '#ffe08a' : cfg.colorHex,
           homing: true,
         });
       }
-      this.emitSparks(playerPos.x + fwdX * 1.6, playerPos.y + 1.5, playerPos.z + fwdZ * 1.6, 28, cfg.colorHex, 16, 4);
-      this.spawnShockRing(playerPos.x, playerPos.y + 0.5, playerPos.z, cfg.colorHex, 1.0, 7.5, 0.38);
-      ev.cameraShake = 0.42;
+      this.emitSparks(playerPos.x + fwdX * 1.6, playerPos.y + 1.5, playerPos.z + fwdZ * 1.6, 28 + comboTier * 5, cfg.colorHex, 16, 4);
+      this.spawnShockRing(playerPos.x, playerPos.y + 0.5, playerPos.z, cfg.colorHex, 1.0, 7.5 + comboTier, 0.38);
+      ev.cameraShake = 0.42 + (comboTier - 1) * 0.1;
     } else if (stance === 'water_nano') {
-      // Wide silver-cyan Nanite Origami Wave + 3 rapid nanite spheres
-      this.spawnShockRing(playerPos.x, playerPos.y + 0.6, playerPos.z, cfg.colorHex, 1.4, 14.5, 0.52);
-      this.emitSparks(playerPos.x, playerPos.y + 1.3, playerPos.z, 34, cfg.colorHex, 18, 5);
+      this.spawnShockRing(playerPos.x, playerPos.y + 0.6, playerPos.z, cfg.colorHex, 1.4, 14.5 + comboTier, 0.52);
+      this.emitSparks(playerPos.x, playerPos.y + 1.3, playerPos.z, 34 + comboTier * 5, cfg.colorHex, 18, 5);
       for (let i = -1; i <= 1; i++) {
         const ang = i * 0.32;
         const dx = fwdX * Math.cos(ang) - fwdZ * Math.sin(ang);
@@ -1099,8 +1257,10 @@ export class BanqCombatSystem {
           pos: new THREE.Vector3(playerPos.x + dx * 1.6, playerPos.y + 1.4, playerPos.z + dz * 1.6),
           vel: new THREE.Vector3(dx * 28, 0, dz * 28),
           damage: Math.round(22 * dmgScale),
+          comboTier,
+          damageMult: dmgScale,
           radius: 2.0,
-          colorHex: cfg.colorHex,
+          colorHex: comboTier >= 4 ? '#ffe08a' : cfg.colorHex,
           slowTarget: true,
         });
       }
@@ -1109,33 +1269,30 @@ export class BanqCombatSystem {
         const d = Math.hypot(e.pos.x - playerPos.x, e.pos.z - playerPos.z);
         if (d < 13.5 + e.radius) {
           e.slowTimer = 4.2;
-          this.damageEnemy(e, Math.round(26 * dmgScale), e.pos.x - playerPos.x, e.pos.z - playerPos.z, 10, stance, ev);
+          this.damageEnemy(e, Math.round(26 * dmgScale), e.pos.x - playerPos.x, e.pos.z - playerPos.z, 10, stance, ev, 12, comboTier, dmgScale);
         }
       }
-      ev.cameraShake = 0.48;
+      ev.cameraShake = 0.48 + (comboTier - 1) * 0.1;
     } else if (stance === 'air_quantum') {
-      // Quantum Collapse Vortex ahead of Zeferra — pulls enemies inward + slashes + air lift!
       const vx = playerPos.x + fwdX * 10.5;
       const vz = playerPos.z + fwdZ * 10.5;
       const vy = groundHeightAt(vx, vz) + 1.2;
       this.spawnShockRing(vx, vy, vz, cfg.colorHex, 12.5, 1.4, 0.55);
-      this.emitSparks(vx, vy + 0.8, vz, 36, cfg.colorHex, 19, 8);
+      this.emitSparks(vx, vy + 0.8, vz, 36 + comboTier * 6, cfg.colorHex, 19, 8);
       for (const e of this.enemies) {
         if (e.dead) continue;
         const dx = vx - e.pos.x;
         const dz = vz - e.pos.z;
         const d = Math.hypot(dx, dz);
         if (d < 15.5) {
-          // Pull toward vortex center
           e.vel.x += (dx / Math.max(0.5, d)) * 24;
           e.vel.z += (dz / Math.max(0.5, d)) * 24;
-          this.damageEnemy(e, Math.round(32 * dmgScale), -dx, -dz, 6, stance, ev);
+          this.damageEnemy(e, Math.round(32 * dmgScale), -dx, -dz, 6, stance, ev, 14, comboTier, dmgScale);
         }
       }
       grantAirLift = 11.5;
-      ev.cameraShake = 0.45;
+      ev.cameraShake = 0.45 + (comboTier - 1) * 0.1;
     } else {
-      // Zeferra Earth/Blockchain: 5 Ledger-Stone Pillars erupting forward + Bastion Shield!
       grantShieldSec = 2.4;
       for (let i = 0; i < this.ledgerPillars.length; i++) {
         const dist = 3.8 + i * 3.1;
@@ -1147,7 +1304,7 @@ export class BanqCombatSystem {
         p.mesh.rotation.y = playerYaw + i * 0.25;
         p.mesh.visible = true;
         p.timer = 0.95 - i * 0.06;
-        this.emitSparks(px, py + 1.8, pz, 10, cfg.colorHex, 12, 9);
+        this.emitSparks(px, py + 1.8, pz, 10 + comboTier * 2, cfg.colorHex, 12, 9);
       }
       this.spawnShockRing(playerPos.x + fwdX * 6, playerPos.y + 0.4, playerPos.z + fwdZ * 6, cfg.colorHex, 1.5, 11.5, 0.5);
       for (const e of this.enemies) {
@@ -1158,10 +1315,10 @@ export class BanqCombatSystem {
         const across = Math.abs(-rx * fwdZ + rz * fwdX);
         if (along > 0.5 && along < 19.5 && across < 4.5 + e.radius) {
           e.staggerTimer = 1.3;
-          this.damageEnemy(e, Math.round(38 * dmgScale), fwdX, fwdZ, 18, stance, ev);
+          this.damageEnemy(e, Math.round(38 * dmgScale), fwdX, fwdZ, 18, stance, ev, 18, comboTier, dmgScale);
         }
       }
-      ev.cameraShake = 0.65;
+      ev.cameraShake = 0.65 + (comboTier - 1) * 0.12;
     }
 
     if (ev.sfxHits > 0) {
@@ -1174,7 +1331,6 @@ export class BanqCombatSystem {
 
   /**
    * Boss-Mode Heavy Guard Break / Aerial Shatter Slam (B / HUD button).
-   * Deals heavy Boss Stagger Gauge damage; breaking stagger stuns the boss for 3.5s (1.6x damage!).
    */
   public performHeavyBreak(
     playerPos: THREE.Vector3,
@@ -1182,20 +1338,24 @@ export class BanqCombatSystem {
     stance: ElementStanceId,
     isAirborne: boolean,
     comboMultiplier: number,
+    explicitDamageMult?: number,
+    explicitTier?: TrickTier,
   ): CombatEvents {
     const ev = this.blankEvents();
     const cfg = ELEMENT_CONFIGS[stance];
+    const comboTier = explicitTier ?? getTrickTier(comboMultiplier);
+    const multBoost = explicitDamageMult ?? comboDamageMultiplier(comboMultiplier);
+    const tierAccent = getTrickTierAccentHex(comboTier, cfg.secondaryHex);
     const fwdX = -Math.sin(playerYaw);
     const fwdZ = -Math.cos(playerYaw);
 
     const impactX = playerPos.x + fwdX * (isAirborne ? 1.5 : 3.2);
     const impactZ = playerPos.z + fwdZ * (isAirborne ? 1.5 : 3.2);
     const impactY = groundHeightAt(impactX, impactZ) + 0.45;
-    this.spawnShockRing(impactX, impactY, impactZ, cfg.secondaryHex, 1.2, isAirborne ? 14.5 : 11.0, 0.52);
-    this.emitSparks(impactX, impactY + 0.8, impactZ, 38, cfg.colorHex, 18, 9);
+    this.spawnShockRing(impactX, impactY, impactZ, tierAccent, 1.2, (isAirborne ? 14.5 : 11.0) + comboTier, 0.52);
+    this.emitSparks(impactX, impactY + 0.8, impactZ, 38 + comboTier * 8, tierAccent, 18 + comboTier * 2, 9);
 
     const baseDmg = isAirborne ? 60 : 46;
-    const multBoost = 1 + (comboMultiplier - 1) * 0.16;
     const finalDmg = Math.round(baseDmg * multBoost);
     const range = isAirborne ? 13.0 : 9.8;
 
@@ -1205,27 +1365,30 @@ export class BanqCombatSystem {
       const dz = enemy.pos.z - impactZ;
       const dist = Math.hypot(dx, dz);
       if (dist > range + enemy.radius) continue;
-      this.damageEnemy(enemy, finalDmg, dx, dz, 22, stance, ev, isAirborne ? 44 : 34);
+      this.damageEnemy(enemy, finalDmg, dx, dz, 22, stance, ev, isAirborne ? 44 : 34, comboTier, multBoost);
     }
 
     ev.hitstopSec = ev.sfxHits > 0 ? 0.068 : 0.025;
-    ev.cameraShake = ev.sfxHits > 0 ? 0.92 : 0.45;
+    ev.cameraShake = Math.max(ev.cameraShake, (ev.sfxHits > 0 ? 0.92 : 0.45) + (comboTier - 1) * 0.14);
     ev.sfxHeavyHit = true;
     return ev;
   }
 
   /**
    * Timed Dodge / Perfect Parry Counter (X / Boss HUD button).
-   * If triggered while a Boss is telegraphing or near an active hazard, triggers a counter-parry!
    */
   public tryPerfectParry(
     playerPos: THREE.Vector3,
     stance: ElementStanceId,
+    comboMultiplier = 1,
+    explicitDamageMult?: number,
+    explicitTier?: TrickTier,
   ): { parried: boolean; events: CombatEvents } {
     const ev = this.blankEvents();
     let parried = false;
+    const comboTier = explicitTier ?? getTrickTier(comboMultiplier);
+    const multBoost = explicitDamageMult ?? comboDamageMultiplier(comboMultiplier);
 
-    // 1. Check nearby hostile projectiles or shockwaves
     for (const p of this.projectiles) {
       if (!p.active || p.fromPlayer) continue;
       if (p.pos.distanceTo(playerPos) < 8.5) {
@@ -1245,7 +1408,6 @@ export class BanqCombatSystem {
       }
     }
 
-    // 2. Check telegraphing Boss within counter distance
     const boss = this.enemies.find((e) => e.isBoss && !e.dead);
     if (boss && boss.windupTimer > 0 && boss.pos.distanceTo(playerPos) < 30) {
       parried = true;
@@ -1264,13 +1426,15 @@ export class BanqCombatSystem {
       if (boss) {
         this.damageEnemy(
           boss,
-          38,
+          Math.round(38 * multBoost),
           boss.pos.x - playerPos.x,
           boss.pos.z - playerPos.z,
           12,
           stance,
           ev,
           45,
+          comboTier,
+          multBoost,
         );
       }
       this.stageBanner = 'PERFECT PARRY · +22% BINDING & BOSS STAGGER';
@@ -1286,8 +1450,13 @@ export class BanqCombatSystem {
   public performFusionOverdrive(
     playerPos: THREE.Vector3,
     _activeCharacter: CharacterId,
+    comboMultiplier = 1,
+    explicitDamageMult?: number,
+    explicitTier?: TrickTier,
   ): CombatEvents {
     const ev = this.blankEvents();
+    const comboTier = explicitTier ?? getTrickTier(comboMultiplier);
+    const dmgScale = explicitDamageMult ?? comboDamageMultiplier(comboMultiplier);
     this.spawnShockRing(playerPos.x, playerPos.y + 0.6, playerPos.z, '#ffe08a', 1.4, 26.0, 0.85);
     this.spawnShockRing(playerPos.x, playerPos.y + 1.4, playerPos.z, '#7eeeff', 1.0, 22.0, 0.72);
     this.emitSparks(playerPos.x, playerPos.y + 1.4, playerPos.z, 75, '#ffe08a', 26, 12);
@@ -1300,13 +1469,141 @@ export class BanqCombatSystem {
       const d = Math.hypot(dx, dz);
       if (d < 25.5 + e.radius) {
         e.staggerTimer = 2.2;
-        this.damageEnemy(e, 95, dx, dz, 26, 'fire_ai', ev, 50);
+        this.damageEnemy(e, Math.round(95 * dmgScale), dx, dz, 26, 'fire_ai', ev, 50, comboTier, dmgScale);
       }
     }
 
     ev.hitstopSec = 0.075;
-    ev.cameraShake = 1.25;
+    ev.cameraShake = 1.25 + (comboTier - 1) * 0.12;
     ev.sfxHeavyHit = true;
+    return ev;
+  }
+
+  /**
+   * Twin Collision Hydrogen Fusion Blast:
+   * Triggered whenever Dante & Zeferra collide in the Grand Arena — deals real AoE damage,
+   * radial knockback, and Boss Stagger scaled by active comboDamageMult!
+   */
+  public triggerTwinCollisionExplosion(
+    epicenter: THREE.Vector3,
+    comboMultiplier = 1,
+    explicitDamageMult?: number,
+    explicitTier?: TrickTier,
+  ): CombatEvents {
+    const ev = this.blankEvents();
+    const blastRadius = 21.0;
+    const comboTier = explicitTier ?? getTrickTier(comboMultiplier);
+    const dmgScale = explicitDamageMult ?? comboDamageMultiplier(comboMultiplier);
+    const blastDmg = Math.round(78 * dmgScale);
+
+    this.spawnShockRing(epicenter.x, epicenter.y + 0.5, epicenter.z, '#ffe08a', 1.2, blastRadius, 0.78);
+    this.spawnShockRing(epicenter.x, epicenter.y + 1.4, epicenter.z, '#7eeeff', 0.9, blastRadius * 0.86, 0.66);
+    this.emitSparks(epicenter.x, epicenter.y + 1.4, epicenter.z, 64, '#ffe08a', 24, 11);
+    this.emitSparks(epicenter.x, epicenter.y + 1.4, epicenter.z, 48, '#7eeeff', 21, 9);
+
+    for (const e of this.enemies) {
+      if (e.dead) continue;
+      const dx = e.pos.x - epicenter.x;
+      const dz = e.pos.z - epicenter.z;
+      const d = Math.hypot(dx, dz);
+      if (d < blastRadius + e.radius) {
+        e.staggerTimer = Math.max(e.staggerTimer, 1.8);
+        this.damageEnemy(e, blastDmg, dx, dz, 25, 'fire_ai', ev, 45, comboTier, dmgScale);
+      }
+    }
+
+    if (ev.sfxHits > 0) {
+      ev.hitstopSec = 0.07;
+      ev.sfxHeavyHit = true;
+      this.stageBanner = `TWIN FUSION BLAST · ${ev.sfxHits} HOSTILE${ev.sfxHits > 1 ? 'S' : ''} SCORCHED`;
+      this.stageBannerTimer = 2.6;
+    }
+    ev.cameraShake = 1.35;
+    return ev;
+  }
+
+  /**
+   * Finds the nearest living enemy for canon 3-person tournament squad support AI.
+   */
+  public findNearestHostile(
+    fromPos: THREE.Vector3,
+    maxDist: number,
+    outPos: THREE.Vector3,
+  ): boolean {
+    let best: CombatEnemy | null = null;
+    let bestD = maxDist;
+    for (const e of this.enemies) {
+      if (e.dead) continue;
+      const d = Math.hypot(e.pos.x - fromPos.x, e.pos.z - fromPos.z);
+      if (d < bestD) {
+        bestD = d;
+        best = e;
+      }
+    }
+    if (!best) return false;
+    outPos.copy(best.pos);
+    return true;
+  }
+
+  /**
+   * Fires a squadmate's ranged elemental support projectile (e.g., Wai's slowing Nanite Orb).
+   */
+  public spawnSquadSupportProjectile(opts: {
+    origin: THREE.Vector3;
+    target: THREE.Vector3;
+    element: ElementStanceId;
+    damage: number;
+    comboTier?: TrickTier;
+    damageMult?: number;
+    slowTarget: boolean;
+    colorHex: string;
+  }): void {
+    const dir = opts.target.clone().sub(opts.origin).normalize();
+    this.spawnProjectile({
+      fromPlayer: true,
+      element: opts.element,
+      pos: opts.origin,
+      vel: dir.multiplyScalar(27),
+      damage: opts.damage,
+      comboTier: opts.comboTier ?? 1,
+      damageMult: opts.damageMult ?? 1,
+      radius: 1.5,
+      colorHex: opts.colorHex,
+      homing: true,
+      slowTarget: opts.slowTarget,
+      maxAge: 2.0,
+    });
+    this.emitSparks(opts.origin.x, opts.origin.y, opts.origin.z, 10, opts.colorHex, 10, 4);
+  }
+
+  /**
+   * Applies a squadmate's close-range elemental slam/wave hit (Keyholder's Son, Calex, Water Veteran).
+   */
+  public applySquadMeleeSupport(
+    center: THREE.Vector3,
+    radius: number,
+    damage: number,
+    element: ElementStanceId,
+    staggerAmount: number,
+    applySlow: boolean,
+    comboTier: TrickTier = 1,
+    damageMult = 1,
+  ): CombatEvents {
+    const ev = this.blankEvents();
+    const cfg = ELEMENT_CONFIGS[element];
+    this.spawnShockRing(center.x, center.y + 0.45, center.z, cfg.colorHex, 0.8, radius * 0.9, 0.44);
+    this.emitSparks(center.x, center.y + 1.1, center.z, 16 + (comboTier - 1) * 4, cfg.colorHex, 13, 5);
+
+    for (const e of this.enemies) {
+      if (e.dead) continue;
+      const dx = e.pos.x - center.x;
+      const dz = e.pos.z - center.z;
+      const d = Math.hypot(dx, dz);
+      if (d <= radius + e.radius) {
+        if (applySlow) e.slowTimer = Math.max(e.slowTimer, 3.0);
+        this.damageEnemy(e, damage, dx, dz, 9, element, ev, staggerAmount, comboTier, damageMult);
+      }
+    }
     return ev;
   }
 
@@ -1319,8 +1616,11 @@ export class BanqCombatSystem {
     stance: ElementStanceId,
     ev: CombatEvents,
     staggerAmount = 10,
+    comboTier: TrickTier = 1,
+    damageMult = 1,
   ): void {
-    const staggerMult = enemy.isBoss && enemy.staggerTimer > 0 ? 1.6 : 1.0;
+    const isStaggerBonus = enemy.isBoss && enemy.staggerTimer > 0;
+    const staggerMult = isStaggerBonus ? 1.6 : 1.0;
     const finalDmg = Math.round(amount * staggerMult);
     enemy.hp -= finalDmg;
     enemy.hitFlashTimer = 0.16;
@@ -1345,7 +1645,29 @@ export class BanqCombatSystem {
     enemy.vel.z += (dirZ / len) * knockback * kbScale;
 
     const cfg = ELEMENT_CONFIGS[stance];
-    this.emitSparks(enemy.pos.x, enemy.pos.y + 2.0, enemy.pos.z, 14, cfg.colorHex, 14, 5.5);
+    const tierAccent = getTrickTierAccentHex(comboTier, cfg.colorHex);
+    const sparkCount = 14 + (comboTier - 1) * 8;
+    this.emitSparks(enemy.pos.x, enemy.pos.y + 2.0, enemy.pos.z, sparkCount, cfg.colorHex, 14 + comboTier * 2, 5.5);
+
+    // Tier 2-4 Heavy Boosted Hit Sparks, Micro-Shockwave & Camera Shake!
+    if (comboTier >= 2) {
+      this.emitSparks(enemy.pos.x, enemy.pos.y + 2.1, enemy.pos.z, 8 + comboTier * 5, tierAccent, 17 + comboTier * 2, 7.5);
+      ev.cameraShake = Math.max(ev.cameraShake, 0.22 + (comboTier - 1) * 0.16);
+      if (comboTier >= 3) {
+        this.spawnShockRing(
+          enemy.pos.x,
+          enemy.pos.y + 1.4,
+          enemy.pos.z,
+          tierAccent,
+          0.7,
+          comboTier >= 4 ? 7.4 : 5.2,
+          0.34,
+        );
+      }
+    }
+
+    // Spawn Pooled 3D Floating Damage Number above struck enemy!
+    this.spawnDamageNumber(enemy.pos, finalDmg, tierAccent, comboTier, damageMult, isStaggerBonus);
 
     ev.sfxHits += 1;
     ev.bindingDelta += enemy.isBoss ? 5 : 7;
@@ -1555,7 +1877,7 @@ export class BanqCombatSystem {
           const d = Math.hypot(e.pos.x - p.pos.x, e.pos.z - p.pos.z);
           if (d < p.radius + e.radius && Math.abs(e.pos.y + 1.6 - p.pos.y) < 3.6) {
             if (p.slowTarget) e.slowTimer = 3.8;
-            this.damageEnemy(e, p.damage, p.vel.x, p.vel.z, 9, p.element, ev);
+            this.damageEnemy(e, p.damage, p.vel.x, p.vel.z, 9, p.element, ev, 10, p.comboTier, p.damageMult);
             p.active = false;
             p.mesh.visible = false;
             break;
@@ -1572,6 +1894,25 @@ export class BanqCombatSystem {
           p.mesh.visible = false;
         }
       }
+    }
+
+    // 5B. Update Pooled 3D Floating Damage Numbers
+    for (let i = 0; i < this.damageNumbers.length; i++) {
+      const dn = this.damageNumbers[i];
+      if (!dn.active) continue;
+      dn.age += safeDt;
+      if (dn.age >= dn.duration) {
+        dn.active = false;
+        dn.sprite.visible = false;
+        continue;
+      }
+      const t = dn.age / dn.duration;
+      dn.vel.y = THREE.MathUtils.damp(dn.vel.y, 0.8, 3.2, safeDt);
+      dn.pos.addScaledVector(dn.vel, safeDt);
+      dn.sprite.position.copy(dn.pos);
+      const pop = t < 0.14 ? 0.65 + (t / 0.14) * 0.55 : t < 0.28 ? 1.2 - ((t - 0.14) / 0.14) * 0.2 : 1.0;
+      dn.sprite.scale.set(dn.baseScaleX * pop, dn.baseScaleY * pop, 1);
+      dn.mat.opacity = t > 0.62 ? 1 - (t - 0.62) / 0.38 : 1;
     }
 
     // 6. Update Enemies & AI Telegraphs

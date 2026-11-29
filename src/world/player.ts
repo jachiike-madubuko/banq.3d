@@ -5,9 +5,11 @@ import {
   CharacterId,
   ELEMENT_CONFIGS,
   ElementStanceId,
+  getTrickTier,
   RideState,
+  TrickTier,
 } from './combatTypes';
-import { buildFighterRig, FighterRig } from './fighterModels';
+import { buildFighterRig, FighterRig, tryAttachDropInGlb } from './fighterModels';
 import { HoverBikeMesh } from './hoverBike';
 import { clamp } from './noise';
 import { PainterlyUniforms } from './painterly';
@@ -21,6 +23,20 @@ import { ProceduralTextures } from './textures';
 import { WorldTrickPark } from './trickPark';
 
 export type CameraMode = 'third-person' | 'free-cam';
+
+export interface PlayerTraversalSync {
+  rideState: RideState;
+  grindingRailIdx: number;
+  grindDist: number;
+  grindDir: number;
+  grindSpeed: number;
+  wallRiding: boolean;
+  wallSurfaceId: string;
+  wallMoveSign: number;
+  wallColor: string;
+  wallNormal: THREE.Vector3;
+  wallTangent: THREE.Vector3;
+}
 
 export interface PlayerActionCallbacks {
   onStateChange?: () => void;
@@ -55,12 +71,90 @@ const _seatWorldQuat = new THREE.Quaternion();
 const _railPos = new THREE.Vector3();
 const _railTan = new THREE.Vector3();
 
-const DANTE_AIR_TRICKS = ['KICKFLIP', 'HEELFLIP', '360 SHUVIT', 'METHOD GRAB', 'HARDFLIP'];
+type FlipStyle = 'board' | 'backflip' | 'spin' | 'corkscrew' | 'double_backflip';
+
+interface TrickSpec {
+  label: string;
+  points: number;
+  style: FlipStyle;
+  turns: number;
+  duration: number;
+}
+
+const DANTE_AIR_TIERS: Record<TrickTier, TrickSpec[]> = {
+  1: [
+    { label: 'KICKFLIP', points: 190, style: 'board', turns: 1, duration: 0.42 },
+    { label: 'HEELFLIP', points: 200, style: 'board', turns: 1, duration: 0.42 },
+    { label: 'OLLIE 180', points: 210, style: 'spin', turns: 0.5, duration: 0.4 },
+  ],
+  2: [
+    { label: 'BACKFLIP', points: 310, style: 'backflip', turns: 1, duration: 0.48 },
+    { label: '360 SHUVIT', points: 320, style: 'spin', turns: 1, duration: 0.46 },
+    { label: 'INDY 360', points: 340, style: 'spin', turns: 1, duration: 0.46 },
+  ],
+  3: [
+    { label: 'MISTY FLIP 540', points: 460, style: 'corkscrew', turns: 1.5, duration: 0.54 },
+    { label: '540 HARDFLIP', points: 480, style: 'spin', turns: 1.5, duration: 0.52 },
+    { label: 'RODEO BACKFLIP', points: 500, style: 'corkscrew', turns: 1.5, duration: 0.54 },
+  ],
+  4: [
+    { label: '720 CORKSCREW', points: 680, style: 'corkscrew', turns: 2, duration: 0.62 },
+    { label: 'DOUBLE BACKFLIP', points: 720, style: 'double_backflip', turns: 2, duration: 0.62 },
+    { label: 'QUANTUM 900', points: 780, style: 'corkscrew', turns: 2.5, duration: 0.66 },
+  ],
+};
+
+const ZEFERRA_AIR_TIERS: Record<TrickTier, TrickSpec[]> = {
+  1: [
+    { label: 'AIR 180', points: 190, style: 'spin', turns: 0.5, duration: 0.4 },
+    { label: 'MUTE GRAB', points: 200, style: 'spin', turns: 0.5, duration: 0.42 },
+    { label: 'SAFETY GRAB', points: 210, style: 'spin', turns: 1, duration: 0.42 },
+  ],
+  2: [
+    { label: 'KINETIC BACKFLIP', points: 320, style: 'backflip', turns: 1, duration: 0.48 },
+    { label: 'AIR 360 SPIN', points: 330, style: 'spin', turns: 1, duration: 0.46 },
+    { label: 'UNITY 360', points: 340, style: 'spin', turns: 1, duration: 0.46 },
+  ],
+  3: [
+    { label: 'MISTY FLIP 540', points: 470, style: 'corkscrew', turns: 1.5, duration: 0.54 },
+    { label: 'PHASE BIO 540', points: 490, style: 'corkscrew', turns: 1.5, duration: 0.54 },
+    { label: 'VORTEX BACKFLIP', points: 510, style: 'backflip', turns: 1.5, duration: 0.54 },
+  ],
+  4: [
+    { label: '720 CORKSCREW', points: 690, style: 'corkscrew', turns: 2, duration: 0.62 },
+    { label: 'DOUBLE BACKFLIP', points: 730, style: 'double_backflip', turns: 2, duration: 0.62 },
+    { label: 'QUANTUM 900', points: 790, style: 'corkscrew', turns: 2.5, duration: 0.66 },
+  ],
+};
+
 const DANTE_GRIND_TRICKS = ['50-50 GRIND', 'BOARDSLIDE', 'NOSEGRIND', 'CROOKED GRIND'];
-const DANTE_RAIL_EXIT_TRICKS = ['RAIL BACKFLIP BOOST', 'TRE-FLIP RAIL LAUNCH', 'SUPER HEELFLIP POP', 'RAIL 360 BOOST'];
-const ZEFERRA_AIR_TRICKS = ['AIR 360', 'MUTE GRAB', 'UNITY SPIN', 'PHASE GRAB', 'MISTY FLIP'];
 const ZEFERRA_GRIND_TRICKS = ['SOUL GRIND', 'ROYAL GRIND', 'ACID GRIND', 'TORQUE SLIDE'];
-const ZEFERRA_RAIL_EXIT_TRICKS = ['KINETIC MISTY LAUNCH', 'PHASE 540 RAIL BOOST', 'UNITY FLIP LAUNCH', 'VORTEX RAIL POP'];
+
+const RAIL_EXIT_TIERS: Record<TrickTier, TrickSpec> = {
+  1: { label: 'RAIL OLLIE BOOST', points: 240, style: 'board', turns: 1, duration: 0.44 },
+  2: { label: 'RAIL BACKFLIP BOOST', points: 360, style: 'backflip', turns: 1, duration: 0.5 },
+  3: { label: 'RAIL 540 MISTY LAUNCH', points: 520, style: 'corkscrew', turns: 1.5, duration: 0.56 },
+  4: { label: '720 SUPERNOVA RAIL LAUNCH', points: 740, style: 'double_backflip', turns: 2, duration: 0.64 },
+};
+
+const BIKE_AIR_TIERS: Record<TrickTier, TrickSpec[]> = {
+  1: [
+    { label: 'AERO BARREL ROLL', points: 220, style: 'board', turns: 1, duration: 0.46 },
+    { label: 'ION TAIL HOP', points: 230, style: 'spin', turns: 0.5, duration: 0.44 },
+  ],
+  2: [
+    { label: 'HOVER BACKFLIP', points: 360, style: 'backflip', turns: 1, duration: 0.52 },
+    { label: '360 ION TAILWHIP', points: 380, style: 'spin', turns: 1, duration: 0.52 },
+  ],
+  3: [
+    { label: '540 BARREL CORKSCREW', points: 540, style: 'corkscrew', turns: 1.5, duration: 0.58 },
+    { label: 'INVERTED BOOST LOOP', points: 560, style: 'backflip', turns: 1.5, duration: 0.58 },
+  ],
+  4: [
+    { label: '720 HYPER-CORKSCREW', points: 760, style: 'corkscrew', turns: 2, duration: 0.66 },
+    { label: 'DOUBLE BACKFLIP SURGE', points: 820, style: 'double_backflip', turns: 2, duration: 0.68 },
+  ],
+};
 
 /**
  * Dual-Character Skate 3 / Jet Set Radio Future + Element-Tech Action Controller
@@ -128,8 +222,11 @@ export class WorldPlayer {
   private wallMoveSign = 1;
   private wallColor = '#e8b84b';
 
-  // Trick animation timers
+  // Trick animation timers (escalating multi-axis flips for fighters & Hover Bike)
   private flipAnimTimer = 0;
+  private flipDuration = 0.44;
+  private flipStyle: FlipStyle = 'board';
+  private flipTurns = 1;
   private flipAxis: 'x' | 'y' | 'z' = 'z';
   private attackAnimTimer = 0;
   private carveLean = 0;
@@ -137,9 +234,21 @@ export class WorldPlayer {
   private danceSpinOffset = 0;
   private cameraShake = 0;
 
+  // Hover Bike aerial stunt state
+  private bikeTrickTimer = 0;
+  private bikeTrickDuration = 0.52;
+  private bikeTrickStyle: FlipStyle = 'board';
+  private bikeTrickTurns = 1;
+  private bikeTrickDir = 1;
+  private bikeTrickCooldown = 0;
+  private bikeCrestCooldown = 0;
+  private prevBikeGroundY = 0;
+  private prevBikeHorizSpeed = 0;
+
   // Trick Combo scoring
   public pendingComboPoints = 0;
   public comboMultiplier = 1;
+  public comboSource: 'gear' | 'bike' = 'gear';
   public currentTrickLabel = '';
   public trickFeed: string[] = [];
   public bestCombo = 0;
@@ -147,6 +256,7 @@ export class WorldPlayer {
   public comboBankedFlash = 0;
   private trickLabelTimer = 0;
   private comboGraceTimer = 0;
+  private readonly comboGraceMax = 2.1;
   private trickCycleIdx = 0;
 
   // Combat visual buffs & Boss Arena Mode state
@@ -292,13 +402,71 @@ export class WorldPlayer {
     this.bestCombo = 0;
   }
 
-  private addTrick(label: string, basePts: number): void {
+  public getComboGraceRatio(): number {
+    if (this.pendingComboPoints <= 0) return 0;
+    if (
+      this.grindingRailIdx >= 0 ||
+      this.wallRiding ||
+      (!this.onGround && !this.ridingBike) ||
+      (this.ridingBike && this.altitude >= 4)
+    ) {
+      return 1;
+    }
+    return clamp(this.comboGraceTimer / this.comboGraceMax, 0, 1);
+  }
+
+  public extendComboGrace(bonusSec = 0.9): void {
+    if (this.pendingComboPoints <= 0) return;
+    this.comboGraceTimer = Math.min(this.comboGraceMax, this.comboGraceTimer + bonusSec);
+  }
+
+  public getTraversalSync(): PlayerTraversalSync {
+    return {
+      rideState: this.rideState,
+      grindingRailIdx: this.grindingRailIdx,
+      grindDist: this.grindDist,
+      grindDir: this.grindDir,
+      grindSpeed: this.grindSpeed,
+      wallRiding: this.wallRiding,
+      wallSurfaceId: this.wallSurfaceId,
+      wallMoveSign: this.wallMoveSign,
+      wallColor: this.wallColor,
+      wallNormal: this.wallNormal,
+      wallTangent: this.wallTangent,
+    };
+  }
+
+  public async tryLoadOptionalGlbs(): Promise<number> {
+    let loaded = 0;
+    const dOk = await tryAttachDropInGlb(
+      this.danteRig.proceduralBody,
+      this.danteRig.externalModelSlot,
+      'dante',
+      2.06,
+    );
+    if (dOk) loaded += 1;
+    const zOk = await tryAttachDropInGlb(
+      this.zeferraRig.proceduralBody,
+      this.zeferraRig.externalModelSlot,
+      'zeferra',
+      2.04,
+    );
+    if (zOk) loaded += 1;
+    return loaded;
+  }
+
+  private addTrick(
+    label: string,
+    basePts: number,
+    source: 'gear' | 'bike' = 'gear',
+  ): void {
     this.pendingComboPoints += basePts;
     this.comboMultiplier = Math.min(8, this.comboMultiplier + 1);
+    this.comboSource = source;
     this.currentTrickLabel = label;
-    this.trickLabelTimer = 1.65;
-    this.comboGraceTimer = 1.6;
-    this.trickFeed = [label, ...this.trickFeed].slice(0, 3);
+    this.trickLabelTimer = 1.85;
+    this.comboGraceTimer = this.comboGraceMax;
+    this.trickFeed = [label, ...this.trickFeed].slice(0, 4);
     this.cb.onTrickScored?.(label, basePts, this.comboMultiplier);
   }
 
@@ -311,10 +479,45 @@ export class WorldPlayer {
     this.pendingComboPoints = 0;
     this.comboMultiplier = 1;
     this.trickFeed = [];
-    this.comboBankedFlash = 1.25;
+    this.comboBankedFlash = 1.35;
     this.currentTrickLabel = `BANKED +${banked.toLocaleString()}`;
-    this.trickLabelTimer = 1.35;
+    this.trickLabelTimer = 1.45;
     this.cb.onComboBanked?.(banked, bindingGain);
+  }
+
+  private startFighterFlip(spec: TrickSpec): void {
+    this.flipDuration = spec.duration;
+    this.flipAnimTimer = spec.duration;
+    this.flipStyle = spec.style;
+    this.flipTurns = spec.turns;
+    this.flipAxis = this.trickCycleIdx % 2 === 0 ? 'z' : 'x';
+  }
+
+  private triggerHoverBikeAerialTrick(prefixLabel?: string, dirSign?: number): void {
+    if (this.bikeTrickCooldown > 0) return;
+    const tier = getTrickTier(this.comboMultiplier);
+    const pool = BIKE_AIR_TIERS[tier];
+    const spec = pool[this.trickCycleIdx++ % pool.length];
+    this.bikeTrickCooldown = 0.52;
+    this.bikeTrickDuration = spec.duration;
+    this.bikeTrickTimer = spec.duration;
+    this.bikeTrickStyle = spec.style;
+    this.bikeTrickTurns = spec.turns;
+    this.bikeTrickDir = dirSign ?? (this.trickCycleIdx % 2 === 0 ? 1 : -1);
+
+    // Give crisp upward air pop + forward momentum surge!
+    this.bikeVel.y = Math.max(this.bikeVel.y + 8.5, 18.0);
+    const label = prefixLabel ? `${prefixLabel} · ${spec.label}` : spec.label;
+    this.addTrick(label, spec.points, 'bike');
+    this.cb.onOlliePop?.(true);
+    this.cb.onEmitSparks?.(
+      this.bikePos.x,
+      this.bikePos.y + 0.5,
+      this.bikePos.z,
+      16 + tier * 6,
+      tier >= 3 ? '#ffe08a' : '#7eeeff',
+      16 + tier * 2,
+    );
   }
 
   private parkBikeBesidePlayer(): void {
@@ -394,11 +597,34 @@ export class WorldPlayer {
     if (code === 'KeyY') {
       this.cb.onStartBossDuel?.();
     }
-    if (code === 'Space' && !this.ridingBike && this.cameraMode === 'third-person') {
-      this.jumpBufferTimer = 0.13;
+    if (code === 'Space' && this.cameraMode === 'third-person') {
+      if (!this.ridingBike) {
+        this.jumpBufferTimer = 0.13;
+      } else {
+        // Hover Bike manual aerial flip when tapping Space with movement while airborne/moving fast!
+        const hasMove =
+          this.keys.has('KeyW') ||
+          this.keys.has('KeyS') ||
+          this.keys.has('KeyA') ||
+          this.keys.has('KeyD') ||
+          this.keys.has('ArrowUp') ||
+          this.keys.has('ArrowDown') ||
+          this.keys.has('ArrowLeft') ||
+          this.keys.has('ArrowRight');
+        if (hasMove && (this.altitude >= 2 || this.prevBikeHorizSpeed >= 38)) {
+          const dir = this.keys.has('KeyA') || this.keys.has('ArrowLeft') ? 1 : -1;
+          this.triggerHoverBikeAerialTrick(undefined, dir);
+        }
+      }
     }
-    if (code === 'KeyE' && !this.ridingBike && this.cameraMode === 'third-person') {
-      this.trickBufferTimer = 0.14;
+    if (code === 'KeyE' && this.cameraMode === 'third-person') {
+      if (!this.ridingBike) {
+        this.trickBufferTimer = 0.14;
+      } else if (this.altitude >= 2 || this.prevBikeHorizSpeed >= 24) {
+        // Manual Hover Bike Aerial Trick on E!
+        const dir = this.keys.has('KeyA') || this.keys.has('ArrowLeft') ? 1 : -1;
+        this.triggerHoverBikeAerialTrick(undefined, dir);
+      }
     }
   };
 
@@ -796,6 +1022,9 @@ export class WorldPlayer {
     if (this.railRegrabCooldown > 0) this.railRegrabCooldown = Math.max(0, this.railRegrabCooldown - safeDt);
     if (this.wallRegrabCooldown > 0) this.wallRegrabCooldown = Math.max(0, this.wallRegrabCooldown - safeDt);
     if (this.flipAnimTimer > 0) this.flipAnimTimer = Math.max(0, this.flipAnimTimer - safeDt);
+    if (this.bikeTrickTimer > 0) this.bikeTrickTimer = Math.max(0, this.bikeTrickTimer - safeDt);
+    if (this.bikeTrickCooldown > 0) this.bikeTrickCooldown = Math.max(0, this.bikeTrickCooldown - safeDt);
+    if (this.bikeCrestCooldown > 0) this.bikeCrestCooldown = Math.max(0, this.bikeCrestCooldown - safeDt);
     if (this.attackAnimTimer > 0) this.attackAnimTimer = Math.max(0, this.attackAnimTimer - safeDt);
     if (this.shieldTimer > 0) this.shieldTimer = Math.max(0, this.shieldTimer - safeDt);
     if (this.invulnTimer > 0) this.invulnTimer = Math.max(0, this.invulnTimer - safeDt);
@@ -889,9 +1118,9 @@ export class WorldPlayer {
       return;
     }
 
-    // --- Hover Bike Flight Mode (preserved intact!) ---
+    // --- Hover Bike Flight Mode (with Manual & Automatic Crest/Ramp Aerial Tricks!) ---
     if (this.ridingBike) {
-      this.updateHoverBike(safeDt, elapsed, moveF, moveR, boost, camera, colliders);
+      this.updateHoverBike(safeDt, elapsed, moveF, moveR, boost, camera, colliders, trickPark);
       return;
     }
 
@@ -966,16 +1195,22 @@ export class WorldPlayer {
         this.velocity.z = nz * boostSpd;
         this.velocity.y = isSkates ? 18.8 : 20.4; // Significantly higher than normal ollie!
 
-        // Automatic stylish flip/trick animation on rail launch
-        this.flipAnimTimer = 0.48;
-        this.flipAxis = isSkates ? 'y' : this.trickCycleIdx % 2 === 0 ? 'x' : 'z';
-        const exitPool = isSkates ? ZEFERRA_RAIL_EXIT_TRICKS : DANTE_RAIL_EXIT_TRICKS;
-        const exitLabel = exitPool[this.trickCycleIdx++ % exitPool.length];
+        // Automatic escalating flip/trick animation on rail launch!
+        const tier = getTrickTier(this.comboMultiplier);
+        const exitSpec = RAIL_EXIT_TIERS[tier];
+        this.startFighterFlip(exitSpec);
 
         this.cb.onOlliePop?.(isSkates);
-        this.addTrick(exitLabel, 260);
-        this.cb.onRailOrWallBoost?.('rail', exitLabel);
-        this.cb.onEmitSparks?.(this.position.x, this.position.y + 0.35, this.position.z, 26, '#ffe08a', 17);
+        this.addTrick(exitSpec.label, exitSpec.points, 'gear');
+        this.cb.onRailOrWallBoost?.('rail', exitSpec.label);
+        this.cb.onEmitSparks?.(
+          this.position.x,
+          this.position.y + 0.35,
+          this.position.z,
+          24 + tier * 6,
+          tier >= 3 ? '#ffe08a' : stanceColor,
+          17 + tier * 2,
+        );
       } else if (sample.reachedEnd) {
         this.grindingRailIdx = -1;
         this.railRegrabCooldown = 0.35;
@@ -1020,12 +1255,20 @@ export class WorldPlayer {
         this.velocity.y = isSkates ? 19.6 : 21.0; // Explosive super-height wall kick!
         this.velocity.z = this.wallNormal.z * 22.0 + moveZ * 17.5;
         this.avatarYaw = Math.atan2(-this.velocity.x, -this.velocity.z);
-        this.flipAnimTimer = 0.5;
-        this.flipAxis = isSkates ? 'y' : 'z';
-        this.addTrick('WALL-RIDE SUPER FLIP', 300);
+        const tier = getTrickTier(this.comboMultiplier);
+        const wallSpec: TrickSpec =
+          tier >= 4
+            ? { label: 'WALL-LAUNCH 720 CORKSCREW', points: 680, style: 'corkscrew', turns: 2, duration: 0.62 }
+            : tier === 3
+              ? { label: 'WALL-LAUNCH 540 MISTY FLIP', points: 490, style: 'corkscrew', turns: 1.5, duration: 0.56 }
+              : tier === 2
+                ? { label: 'WALL-RIDE BACKFLIP LAUNCH', points: 360, style: 'backflip', turns: 1, duration: 0.5 }
+                : { label: 'WALL-RIDE SUPER FLIP', points: 290, style: 'spin', turns: 1, duration: 0.46 };
+        this.startFighterFlip(wallSpec);
+        this.addTrick(wallSpec.label, wallSpec.points, 'gear');
         this.cb.onWallJump?.();
-        this.cb.onRailOrWallBoost?.('wall', 'WALL-RIDE SUPER FLIP');
-        this.cb.onEmitSparks?.(this.position.x, this.position.y + 1.0, this.position.z, 28, this.wallColor, 18);
+        this.cb.onRailOrWallBoost?.('wall', wallSpec.label);
+        this.cb.onEmitSparks?.(this.position.x, this.position.y + 1.0, this.position.z, 26 + tier * 5, this.wallColor, 18);
       } else if (!stillOnWall || this.wallRideTimer > 1.55) {
         this.wallRiding = false;
         this.wallRegrabCooldown = 0.35;
@@ -1099,17 +1342,24 @@ export class WorldPlayer {
         }
       }
 
-      // Mid-air E Trick if we didn't just snap to a rail
+      // Mid-air E Trick if we didn't just snap to a rail — ESCALATES WITH COMBO MULTIPLIER!
       if (this.grindingRailIdx < 0 && !this.onGround && this.trickBufferTimer > 0 && this.trickCooldown <= 0) {
         this.trickBufferTimer = 0;
         this.trickCooldown = 0.42;
-        const pool = isSkates ? ZEFERRA_AIR_TRICKS : DANTE_AIR_TRICKS;
-        const label = pool[this.trickCycleIdx++ % pool.length];
-        this.flipAnimTimer = 0.44;
-        this.flipAxis = isSkates ? 'y' : this.trickCycleIdx % 2 === 0 ? 'z' : 'x';
-        this.velocity.y = Math.max(this.velocity.y, 4.2); // Stylish air hang-time pop!
-        this.addTrick(label, 210);
-        this.cb.onEmitSparks?.(this.position.x, this.position.y + 0.5, this.position.z, 14, stanceColor, 11);
+        const tier = getTrickTier(this.comboMultiplier);
+        const pool = isSkates ? ZEFERRA_AIR_TIERS[tier] : DANTE_AIR_TIERS[tier];
+        const spec = pool[this.trickCycleIdx++ % pool.length];
+        this.startFighterFlip(spec);
+        this.velocity.y = Math.max(this.velocity.y, 4.4 + tier * 0.65); // Stylish escalating air hang-time pop!
+        this.addTrick(spec.label, spec.points, 'gear');
+        this.cb.onEmitSparks?.(
+          this.position.x,
+          this.position.y + 0.5,
+          this.position.z,
+          12 + tier * 5,
+          tier >= 3 ? '#ffe08a' : stanceColor,
+          11 + tier * 2,
+        );
       }
 
       // Gravity & Wind-Glide
@@ -1166,8 +1416,14 @@ export class WorldPlayer {
         colliders.resolvePosition(this.position, 0.85);
       }
 
-      // Ground + Launch Ramp Support
+      // Ground + Elevated Building Rooftop Deck + Launch Ramp Support
       let supportY = this.getSurfaceOrCavernFloorY(this.position.x, this.position.z);
+      if (!this.inMyceliumRave) {
+        const deckY = trickPark.sampleElevatedDecks(this.position.x, this.position.z, this.position.y);
+        if (deckY !== null && deckY > supportY) {
+          supportY = deckY;
+        }
+      }
       const ramp = !this.inMyceliumRave ? trickPark.sampleRamps(this.position.x, this.position.z, this.position.y) : null;
       if (ramp && ramp.onRamp && ramp.height > supportY) {
         supportY = ramp.height;
@@ -1328,21 +1584,32 @@ export class WorldPlayer {
     rig.bodyPivot.rotation.z = THREE.MathUtils.damp(rig.bodyPivot.rotation.z, targetRoll, 11, safeDt);
     rig.bodyPivot.rotation.x = THREE.MathUtils.damp(rig.bodyPivot.rotation.x, targetPitch, 10, safeDt);
 
-    // Mid-air / Rail Trick Spin & Skateboard Flip Animation!
+    // Escalating Mid-Air / Rail Trick Animation (Kickflips -> Backflips -> 360/540 -> 720 Corkscrews & Double Backflips!)
     if (this.flipAnimTimer > 0) {
-      const p = 1 - this.flipAnimTimer / 0.44;
-      if (isSkates) {
-        // Zeferra full-body 360 air spin & stylish grab
-        rig.bodyPivot.rotation.y = p * Math.PI * 2;
-        rig.leftArm.rotation.set(-1.1, 0, 0.95);
-        rig.rightArm.rotation.set(-1.1, 0, -0.95);
+      const p = clamp(1 - this.flipAnimTimer / Math.max(0.1, this.flipDuration), 0, 1);
+      const totalRad = Math.PI * 2 * this.flipTurns;
+      if (this.flipStyle === 'backflip' || this.flipStyle === 'double_backflip') {
+        rig.bodyPivot.rotation.x = -p * totalRad;
+        rig.bodyPivot.rotation.y = 0;
+        rig.leftArm.rotation.set(-1.35, 0, 0.78);
+        rig.rightArm.rotation.set(-1.35, 0, -0.78);
+      } else if (this.flipStyle === 'corkscrew') {
+        rig.bodyPivot.rotation.x = -p * Math.PI * 2 * Math.max(1, Math.floor(this.flipTurns));
+        rig.bodyPivot.rotation.y = p * totalRad;
+        rig.bodyPivot.rotation.z = Math.sin(p * Math.PI) * 0.65;
+        rig.leftArm.rotation.set(-1.2, 0, 1.05);
+        rig.rightArm.rotation.set(-1.2, 0, -1.05);
+      } else if (this.flipStyle === 'spin' || isSkates) {
+        rig.bodyPivot.rotation.y = p * totalRad;
+        rig.leftArm.rotation.set(-1.05, 0, 0.92);
+        rig.rightArm.rotation.set(-1.05, 0, -0.92);
       } else {
-        // Dante's Energy Skateboard flips beneath his boots (Kickflip / Heelflip / Shuvit!)
+        // Dante's Energy Skateboard flips sharply beneath his boots (Kickflip / Heelflip)
         rig.bodyPivot.rotation.y = Math.sin(p * Math.PI) * 0.55;
-        if (this.flipAxis === 'z') rig.boardPivot.rotation.set(0, 0, p * Math.PI * 2);
-        else if (this.flipAxis === 'x') rig.boardPivot.rotation.set(p * Math.PI * 2, 0, 0);
-        else rig.boardPivot.rotation.set(0, p * Math.PI * 2, 0);
-        rig.boardPivot.position.y = 0.17 + Math.sin(p * Math.PI) * 0.35;
+        if (this.flipAxis === 'z') rig.boardPivot.rotation.set(0, 0, p * totalRad);
+        else if (this.flipAxis === 'x') rig.boardPivot.rotation.set(p * totalRad, 0, 0);
+        else rig.boardPivot.rotation.set(0, p * totalRad, 0);
+        rig.boardPivot.position.y = 0.17 + Math.sin(p * Math.PI) * 0.38;
       }
     } else {
       rig.bodyPivot.rotation.y = THREE.MathUtils.damp(
@@ -1404,9 +1671,10 @@ export class WorldPlayer {
     sprint: boolean,
     camera: THREE.PerspectiveCamera,
     colliders: ColliderRegistry,
+    trickPark: WorldTrickPark,
   ): void {
     const moveU =
-      (this.keys.has('Space') || this.keys.has('KeyE') ? 1 : 0) -
+      (this.keys.has('Space') ? 1 : 0) -
       (this.keys.has('KeyC') || this.keys.has('KeyQ') || this.keys.has('ControlLeft') ? 1 : 0);
 
     _forward.set(-Math.sin(this.yaw), 0, -Math.cos(this.yaw));
@@ -1441,7 +1709,11 @@ export class WorldPlayer {
     }
     colliders.resolvePosition(this.bikePos, 1.35);
 
-    const groundY = Math.max(groundHeightAt(this.bikePos.x, this.bikePos.z), WATER_LEVEL);
+    let groundY = Math.max(groundHeightAt(this.bikePos.x, this.bikePos.z), WATER_LEVEL);
+    const bikeDeckY = trickPark.sampleElevatedDecks(this.bikePos.x, this.bikePos.z, this.bikePos.y);
+    if (bikeDeckY !== null && bikeDeckY > groundY) {
+      groundY = bikeDeckY;
+    }
     const minHoverY = groundY + 1.35;
     if (this.bikePos.y < minHoverY) {
       this.bikePos.y = minHoverY;
@@ -1452,9 +1724,35 @@ export class WorldPlayer {
     }
 
     const horizSpeed = Math.hypot(this.bikeVel.x, this.bikeVel.z);
+    this.prevBikeHorizSpeed = horizSpeed;
     const speedRatio = clamp(horizSpeed / 120, 0, 2.0);
     this.speedKmh = Math.round(horizSpeed * 3.6);
-    this.altitude = Math.max(0, Math.round(this.bikePos.y - groundY));
+    const altitudeRaw = Math.max(0, this.bikePos.y - groundY);
+    this.altitude = Math.round(altitudeRaw);
+
+    // AUTOMATIC HOVER BIKE TRICKS: Boosting over ramps or terrain crests launches into aerial stunts!
+    const groundDrop = this.prevBikeGroundY - groundY;
+    this.prevBikeGroundY = groundY;
+    if (sprint && horizSpeed > 52 && this.bikeCrestCooldown <= 0 && this.bikeTrickCooldown <= 0) {
+      const ramp = trickPark.sampleRamps(this.bikePos.x, this.bikePos.z, this.bikePos.y);
+      if (ramp && ramp.onRamp && ramp.nearLip) {
+        this.bikeCrestCooldown = 1.4;
+        this.bikeVel.y = Math.max(this.bikeVel.y, 32.0);
+        this.triggerHoverBikeAerialTrick('RAMP BOOST');
+      } else if (groundDrop > 0.38 && altitudeRaw > 2.4 && altitudeRaw < 24) {
+        this.bikeCrestCooldown = 1.65;
+        this.bikeVel.y = Math.max(this.bikeVel.y, 24.0);
+        this.triggerHoverBikeAerialTrick('CREST LAUNCH');
+      }
+    }
+
+    // Bank Hover Bike combo after grace timer when cruising low & not actively tricking
+    if (this.pendingComboPoints > 0 && this.bikeTrickTimer <= 0 && altitudeRaw < 4.5) {
+      this.comboGraceTimer -= safeDt;
+      if (this.comboGraceTimer <= 0) {
+        this.bankCombo();
+      }
+    }
 
     this.bikeBank = THREE.MathUtils.damp(
       this.bikeBank,
@@ -1469,10 +1767,39 @@ export class WorldPlayer {
       safeDt,
     );
 
+    // Apply escalating Hover Bike aerial flip / barrel roll / 720 corkscrew rotation!
+    let trickPitch = 0;
+    let trickYaw = 0;
+    let trickRoll = 0;
+    if (this.bikeTrickTimer > 0) {
+      const p = clamp(1 - this.bikeTrickTimer / Math.max(0.1, this.bikeTrickDuration), 0, 1);
+      const totalRad = Math.PI * 2 * this.bikeTrickTurns;
+      if (this.bikeTrickStyle === 'backflip' || this.bikeTrickStyle === 'double_backflip') {
+        trickPitch = -p * totalRad;
+      } else if (this.bikeTrickStyle === 'spin') {
+        trickYaw = p * totalRad * this.bikeTrickDir;
+      } else if (this.bikeTrickStyle === 'corkscrew') {
+        trickPitch = -p * Math.PI * 2 * Math.max(1, Math.floor(this.bikeTrickTurns));
+        trickRoll = p * totalRad * this.bikeTrickDir;
+      } else {
+        trickRoll = p * totalRad * this.bikeTrickDir;
+      }
+    }
+
     this.hoverBike.root.position.copy(this.bikePos);
     this.hoverBike.root.rotation.set(0, this.bikeYaw, 0);
-    this.hoverBike.bodyPivot.rotation.set(this.bikePitch, 0, this.bikeBank);
-    this.hoverBike.updateVisuals(elapsed, speedRatio, sprint && (horizSpeed > 12 || Math.abs(this.bikeVel.y) > 4), Math.max(0, this.bikePos.y - groundY), true);
+    this.hoverBike.bodyPivot.rotation.set(
+      this.bikePitch + trickPitch,
+      trickYaw,
+      this.bikeBank + trickRoll,
+    );
+    this.hoverBike.updateVisuals(
+      elapsed,
+      speedRatio,
+      (sprint && (horizSpeed > 12 || Math.abs(this.bikeVel.y) > 4)) || this.bikeTrickTimer > 0,
+      altitudeRaw,
+      true,
+    );
 
     this.hoverBike.root.updateMatrixWorld(true);
     this.hoverBike.seatAnchor.getWorldPosition(_seatWorldPos);

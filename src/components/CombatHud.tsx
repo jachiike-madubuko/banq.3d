@@ -1,4 +1,4 @@
-import { ArrowLeftRight, Flame, Shield, Sparkles, Swords, Zap } from 'lucide-react';
+import { ArrowLeftRight, Flame, Shield, Sparkles, Swords, Users, Zap } from 'lucide-react';
 import {
   CHARACTER_CONFIGS,
   CombatHudSnapshot,
@@ -49,8 +49,6 @@ export function CombatHud({
   const activeElem = ELEMENT_CONFIGS[combat.activeElement];
   const hpPct = Math.max(0, Math.min(100, (combat.hp / combat.maxHp) * 100));
   const fusionReady = combat.bindingCharge >= 100;
-  const showCombo =
-    combat.pendingComboPoints > 0 || combat.currentTrickLabel.length > 0;
 
   return (
     <>
@@ -85,30 +83,6 @@ export function CombatHud({
             <p className="font-display text-sm font-semibold tracking-widest text-[#fff2cc] whitespace-nowrap">
               {combat.waveBanner}
             </p>
-          </div>
-        )}
-
-        {/* Skate 3 / JSRF Live Trick Combo Display */}
-        {showCombo && (
-          <div className="text-center">
-            <div className="inline-flex items-baseline gap-2.5 rounded-lg bg-[#0d121a]/90 border border-white/15 px-4 py-1.5">
-              <span
-                className="font-display text-sm sm:text-base font-bold tracking-wider uppercase whitespace-nowrap"
-                style={{ color: activeElem.colorHex }}
-              >
-                {combat.currentTrickLabel || 'TRICK CHAIN'}
-              </span>
-              {combat.pendingComboPoints > 0 && (
-                <span className="font-mono-tabular text-sm font-bold text-[#f7f3ea] whitespace-nowrap">
-                  {combat.pendingComboPoints.toLocaleString()} ×{combat.comboMultiplier}
-                </span>
-              )}
-            </div>
-            {combat.trickFeed.length > 1 && (
-              <p className="mt-1 font-mono-tabular text-[10px] tracking-wider uppercase text-[#c7cddb]">
-                {combat.trickFeed.slice(1).join('  ·  ')}
-              </p>
-            )}
           </div>
         )}
       </div>
@@ -219,6 +193,48 @@ export function CombatHud({
               />
             </div>
           </div>
+
+          {/* Canon 3-Person Tournament Squad Support Strip */}
+          {!inMyceliumRave && combat.squadMembers.length > 0 && (
+            <div className="pt-2 border-t border-white/10 space-y-1.5">
+              <div className="flex items-center justify-between text-[10px] font-mono-tabular">
+                <span className="inline-flex items-center gap-1 text-[#aeb6c7] uppercase tracking-wider">
+                  <Users className="w-3 h-3 text-[#e8b84b]" />
+                  {combat.squadName}
+                </span>
+                <span className="text-[#7c8599]">AUTO-SUPPORT</span>
+              </div>
+              <div className="grid grid-cols-2 gap-1.5">
+                {combat.squadMembers.map((ally) => (
+                  <div
+                    key={ally.id}
+                    className="rounded-md bg-[#121824] border px-2 py-1"
+                    style={{
+                      borderColor: ally.activeFlash
+                        ? `${ally.colorHex}aa`
+                        : 'rgba(255,255,255,0.08)',
+                    }}
+                  >
+                    <div className="flex items-center justify-between gap-1">
+                      <span className="text-[11px] font-medium text-[#f1f4fa] truncate">
+                        {ally.name}
+                      </span>
+                      <span
+                        className="w-1.5 h-1.5 rounded-full shrink-0"
+                        style={{ backgroundColor: ally.colorHex }}
+                      />
+                    </div>
+                    <p
+                      className="font-mono-tabular text-[9px] uppercase tracking-wider truncate mt-0.5"
+                      style={{ color: ally.activeFlash ? ally.colorHex : '#8892a6' }}
+                    >
+                      {ally.statusLabel}
+                    </p>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
       </div>
 

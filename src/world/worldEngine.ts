@@ -12,15 +12,18 @@ import { ColliderRegistry } from './colliders';
 import { BanqCombatSystem, CombatEvents } from './combatSystem';
 import {
   CharacterId,
+  comboDamageMultiplier,
   CombatHudSnapshot,
   ElementStanceId,
   GameShellMode,
+  getTrickTier,
 } from './combatTypes';
 import { WorldEnvironment } from './environment';
 import { clamp } from './noise';
 import { ActiveNpcDialog, WorldNpcManager } from './npcs';
 import { createPainterlyUniforms, PainterlyUniforms } from './painterly';
 import { CameraMode, WorldPlayer } from './player';
+import { CanonSquadManager } from './squadSystem';
 import { buildAirDominion } from './regions/airDominion';
 import { buildCitadel } from './regions/citadel';
 import { buildCollective } from './regions/collective';
@@ -132,6 +135,7 @@ export class BanqWorldEngine {
   public readonly painterly: PainterlyUniforms;
   public readonly trickPark: WorldTrickPark;
   public readonly combat: BanqCombatSystem;
+  public readonly squad: CanonSquadManager;
 
   private readonly textures: ProceduralTextures;
   private readonly atmosphere: WorldAtmosphere;
@@ -225,6 +229,7 @@ export class BanqWorldEngine {
     this.audio = new WorldAmbientAudio();
     this.trickPark = new WorldTrickPark(this.textures, this.painterly);
     this.combat = new BanqCombatSystem(this.textures, this.painterly);
+    this.squad = new CanonSquadManager(this.textures, this.painterly);
 
     this.surfaceRoot.name = 'BanqSurfaceWorld';
     this.surfaceRoot.add(this.chunks.group);
@@ -232,6 +237,7 @@ export class BanqWorldEngine {
     this.surfaceRoot.add(this.atmosphere.points);
     this.surfaceRoot.add(this.trickPark.group);
     this.surfaceRoot.add(this.combat.group);
+    this.surfaceRoot.add(this.squad.group);
     this.scene.add(this.surfaceRoot);
 
     // Build Battle Colosseum, all 4 BANQ Regions, Distant Genesis Seam Island, and Mycelium Rave
@@ -279,8 +285,14 @@ export class BanqWorldEngine {
         onDodgeParry: () => this.handleDodgeParry(),
         onToggleLockOn: () => this.toggleBossLockOn(),
         onFusionOverdrive: () => this.handleFusionOverdrive(),
-        onCharacterSwitch: () => {
+        onCharacterSwitch: (nextChar) => {
           this.audio.playCharacterSwitch();
+          this.squad.setActiveLeader(
+            nextChar,
+            this.player.position,
+            this.player.avatarYaw,
+            this.combat,
+          );
           this.pushHudSnapshot();
         },
         onElementSwitch: (stance) => {
@@ -335,6 +347,7 @@ export class BanqWorldEngine {
     const start = BANQ_REGIONS.colosseum.spawn;
     this.chunks.forceBuildAround(start.x, start.z);
     this.player.teleportImmediate(start.x, start.z, start.yaw, start.pitch, this.camera);
+    this.squad.setActiveLeader(this.player.activeCharacter, this.player.position, this.player.avatarYaw);
     this.atmosphere.update(0, 0, this.player.position, 'colosseum');
     this.env.update(0, 0, this.player.position, this.painterly, 0, this.atmosphere.lightingMod, 0);
     this.water.update(0, this.env.sunDir, this.env.sunLight.color, this.env.fog.color);
@@ -405,6 +418,7 @@ export class BanqWorldEngine {
   // ===========================================================================
   public previewStarterCharacter(char: CharacterId): void {
     this.player.setCharacter(char, true);
+    this.squad.setActiveLeader(char, this.player.position, this.player.avatarYaw);
     this.pushHudSnapshot();
   }
 
@@ -421,6 +435,7 @@ export class BanqWorldEngine {
     const start = BANQ_REGIONS.colosseum.spawn;
     this.chunks.forceBuildAround(start.x, start.z);
     this.player.teleportImmediate(start.x, start.z, start.yaw, start.pitch, this.camera);
+    this.squad.setActiveLeader(starter, this.player.position, this.player.avatarYaw);
 
     if (launchTrial) {
       this.startColosseumTrial();
@@ -428,6 +443,14 @@ export class BanqWorldEngine {
       this.combat.stopColosseumTrial();
     }
     this.pushHudSnapshot();
+  }
+
+  public async reloadOptionalGlbs(): Promise<number> {
+    const [playerCount, squadCount] = await Promise.all([
+      this.player.tryLoadOptionalGlbs(),
+      this.squad.tryLoadOptionalGlbs(),
+    ]);
+    return playerCount + squadCount;
   }
 
   public setPaused(paused: boolean): void {
@@ -483,6 +506,7 @@ export class BanqWorldEngine {
     const sp = BANQ_REGIONS.colosseum.spawn;
     this.chunks.forceBuildAround(sp.x, sp.z);
     this.player.teleportImmediate(sp.x, sp.z, 0, -0.1, this.camera);
+    this.squad.snapToLeader(this.player.position, this.player.avatarYaw);
     this.hp = this.maxHp;
     this.skillCooldown = 0;
     this.heavyCooldown = 0;
@@ -577,22 +601,33 @@ export class BanqWorldEngine {
     }
     this.chunks.forceBuildAround(pin.x, pin.z);
     this.player.teleportImmediate(pin.x, pin.z, pin.yaw, pin.pitch, this.camera);
+    this.squad.snapToLeader(this.player.position, this.player.avatarYaw);
     this.emitPose();
     this.pushHudSnapshot();
   }
 
   // ===========================================================================
-  // COMBAT HANDLERS
+  // COMBAT HANDLERS — Unified Engine-Linked comboDamageMult & comboTier
   // ===========================================================================
+  private getActiveComboDamageState(): { mult: number; tier: ReturnType<typeof getTrickTier> } {
+    const mult = comboDamageMultiplier(this.player.comboMultiplier);
+    const tier = getTrickTier(this.player.comboMultiplier);
+    return { mult, tier };
+  }
+
   private handlePrimaryAttack(isAirborne: boolean): void {
     this.audio.playElementAttack(this.player.activeElement, false);
+    const { mult, tier } = this.getActiveComboDamageState();
     const ev = this.combat.performPrimaryAttack(
       this.player.position,
       this.player.avatarYaw,
       this.player.activeElement,
       isAirborne,
       this.player.comboMultiplier,
+      mult,
+      tier,
     );
+    if (ev.sfxHits > 0) this.player.extendComboGrace(0.85);
     this.applyCombatEvents(ev);
   }
 
@@ -600,11 +635,14 @@ export class BanqWorldEngine {
     if (this.skillCooldown > 0) return;
     this.skillCooldown = this.skillMaxCooldown;
     this.audio.playElementAttack(this.player.activeElement, true);
+    const { mult, tier } = this.getActiveComboDamageState();
     const res = this.combat.performTechSkill(
       this.player.position,
       this.player.avatarYaw,
       this.player.activeElement,
       this.player.comboMultiplier,
+      mult,
+      tier,
     );
     if (res.grantShieldSec > 0) {
       this.player.shieldTimer = Math.max(this.player.shieldTimer, res.grantShieldSec);
@@ -613,6 +651,7 @@ export class BanqWorldEngine {
       this.player.velocity.y = Math.max(this.player.velocity.y, res.grantAirLift);
       this.player.onGround = false;
     }
+    if (res.events.sfxHits > 0) this.player.extendComboGrace(1.0);
     this.applyCombatEvents(res.events);
     this.pushHudSnapshot();
   }
@@ -621,13 +660,17 @@ export class BanqWorldEngine {
     if (this.heavyCooldown > 0) return;
     this.heavyCooldown = this.heavyMaxCooldown;
     this.audio.playElementAttack(this.player.activeElement, true);
+    const { mult, tier } = this.getActiveComboDamageState();
     const ev = this.combat.performHeavyBreak(
       this.player.position,
       this.player.avatarYaw,
       this.player.activeElement,
       isAirborne,
       this.player.comboMultiplier,
+      mult,
+      tier,
     );
+    if (ev.sfxHits > 0) this.player.extendComboGrace(1.0);
     this.applyCombatEvents(ev);
     this.pushHudSnapshot();
   }
@@ -635,7 +678,14 @@ export class BanqWorldEngine {
   private handleDodgeParry(): void {
     if (this.dodgeCooldown > 0) return;
     this.dodgeCooldown = this.dodgeMaxCooldown;
-    const res = this.combat.tryPerfectParry(this.player.position, this.player.activeElement);
+    const { mult, tier } = this.getActiveComboDamageState();
+    const res = this.combat.tryPerfectParry(
+      this.player.position,
+      this.player.activeElement,
+      this.player.comboMultiplier,
+      mult,
+      tier,
+    );
     if (res.parried) {
       this.parryFlashTimer = 0.75;
       this.skillCooldown = Math.max(0, this.skillCooldown - 1.5);
@@ -655,9 +705,13 @@ export class BanqWorldEngine {
     this.player.invulnTimer = Math.max(this.player.invulnTimer, 0.9);
     this.fusionBannerTimer = 2.6;
     this.audio.playFusionExplosion();
+    const { mult, tier } = this.getActiveComboDamageState();
     const ev = this.combat.performFusionOverdrive(
       this.player.position,
       this.player.activeCharacter,
+      this.player.comboMultiplier,
+      mult,
+      tier,
     );
     this.applyCombatEvents(ev);
     this.pushHudSnapshot();
@@ -734,6 +788,7 @@ export class BanqWorldEngine {
     const dist = Math.hypot(sp.x - this.player.position.x, sp.z - this.player.position.z);
     if (instant || dist > 950) {
       this.player.teleportImmediate(sp.x, sp.z, sp.yaw, sp.pitch, this.camera);
+      this.squad.snapToLeader(this.player.position, this.player.avatarYaw);
     } else {
       this.player.flyTo(sp.x, sp.z, sp.yaw, sp.pitch);
     }
@@ -744,6 +799,7 @@ export class BanqWorldEngine {
     if (this.player.inMyceliumRave) this.exitMyceliumRave(false);
     this.chunks.forceBuildAround(x, z);
     this.player.teleportImmediate(x, z, yaw ?? this.player.yaw, pitch ?? this.player.pitch, this.camera);
+    this.squad.snapToLeader(this.player.position, this.player.avatarYaw);
     const focus = this.getFocusPosition();
     const reg = regionAt(focus.x, focus.z);
     this.atmosphere.update(0, this.elapsed, focus, reg);
@@ -951,9 +1007,15 @@ export class BanqWorldEngine {
         bestCombo: this.player.bestCombo,
         pendingComboPoints: this.player.pendingComboPoints,
         comboMultiplier: this.player.comboMultiplier,
+        comboTier: getTrickTier(this.player.comboMultiplier),
+        comboDamageMult: comboDamageMultiplier(this.player.comboMultiplier),
+        comboGraceRatio: this.player.getComboGraceRatio(),
+        comboSource: this.player.comboSource,
         currentTrickLabel: this.player.currentTrickLabel,
         trickFeed: this.player.trickFeed,
         comboBankedFlash: this.player.comboBankedFlash,
+        squadName: this.squad.getSquadName(),
+        squadMembers: this.squad.getSquadHud(),
         trialActive: this.combat.trialActive,
         bossArenaActive,
         bossLockOn: this.bossLockOn,
@@ -1123,13 +1185,44 @@ export class BanqWorldEngine {
           false,
           this.player.activeCharacter,
         );
+        const { mult: liveDmgMult, tier: liveComboTier } = this.getActiveComboDamageState();
         if (colRes.fusionTriggered) {
           this.player.applyKnockback(colRes.knockbackX, 11.5, colRes.knockbackZ);
           this.player.triggerCameraShake(1.45);
           this.audio.playFusionExplosion();
           this.bindingCharge = clamp(this.bindingCharge + 35, 0, 100);
           this.fusionBannerTimer = 3.2;
+          // Twin Collision Hydrogen Fusion Blast deals real AoE damage, knockback & Boss Stagger scaled by comboDamageMult!
+          const twinBlastEv = this.combat.triggerTwinCollisionExplosion(
+            this.player.position,
+            this.player.comboMultiplier,
+            liveDmgMult,
+            liveComboTier,
+          );
+          this.applyCombatEvents(twinBlastEv);
           this.pushHudSnapshot();
+        }
+
+        // Update auto-swapping 3-person Canon Tournament Squad (skating, rail grinding, wall-riding, rooftop chaining & combat support!)
+        const squadRes = this.squad.update(
+          simDt,
+          this.elapsed,
+          this.player.position,
+          this.player.avatarYaw,
+          this.player.inMyceliumRave,
+          this.player.ridingBike,
+          this.hp / this.maxHp,
+          liveDmgMult,
+          liveComboTier,
+          this.combat,
+          this.trickPark,
+          this.player.getTraversalSync(),
+        );
+        if (squadRes.playerHealAmount > 0) {
+          this.hp = Math.min(this.maxHp, this.hp + squadRes.playerHealAmount);
+        }
+        if (squadRes.combatEvents) {
+          this.applyCombatEvents(squadRes.combatEvents);
         }
 
         const combatEv = this.combat.update(

@@ -7,11 +7,11 @@ interface ControlsPopoverProps {
 
 const KEY_ROWS: Array<{ keys: string; action: string }> = [
   { keys: 'W A S D / Arrows', action: 'Carve, skate, or fly bike' },
-  { keys: 'Space', action: 'Ollie · Super Rail/Wall Flip Launch' },
-  { keys: 'E', action: 'Rail Grind Snap · Mid-Air & Rail Tricks' },
-  { keys: 'Shift', action: 'Kinetic Push / Hover Bike Hyper-Boost' },
-  { keys: 'C / Q', action: 'Switch Character / Element Stance' },
-  { keys: 'LMB / J', action: 'Elemental Melee Combo / Air Drop Slam' },
+  { keys: 'Space', action: 'Ollie · Rail/Wall Launch · Bike Dir-Flip' },
+  { keys: 'E', action: 'Rail Snap · Escalating Air & Bike Tricks' },
+  { keys: 'Shift', action: 'Kinetic Push · Bike Hyper-Boost & Auto Crest Flip' },
+  { keys: 'C / Q', action: 'Switch Fighter (+Canon Squad) / Element' },
+  { keys: 'LMB / J', action: 'Melee Combo / Air Slam (scales up to 2.4× DMG)' },
   { keys: 'RMB / K', action: 'Canon Element-Tech Skill (2.6× on rails)' },
   { keys: 'B / X / Tab', action: 'Guard Break · Dodge/Parry · Boss Lock-On' },
   { keys: 'R', action: 'Hydrogen Fusion Overdrive (100%)' },

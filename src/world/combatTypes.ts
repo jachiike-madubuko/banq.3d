@@ -117,6 +117,71 @@ export const ELEMENT_CONFIGS: Record<ElementStanceId, ElementConfig> = {
   },
 };
 
+export type TrickTier = 1 | 2 | 3 | 4;
+
+export function getTrickTier(comboMultiplier: number): TrickTier {
+  if (comboMultiplier >= 7) return 4;
+  if (comboMultiplier >= 5) return 3;
+  if (comboMultiplier >= 3) return 2;
+  return 1;
+}
+
+export function getTrickTierLabel(tier: TrickTier): string {
+  switch (tier) {
+    case 4:
+      return 'APEX 720';
+    case 3:
+      return 'OVERDRIVE 540';
+    case 2:
+      return 'ACROBATIC 360';
+    default:
+      return 'KINETIC';
+  }
+}
+
+/**
+ * Moderate tier-stepped combat damage multiplier tied directly to comboTier & comboMultiplier:
+ * - Tier 1 (Kinetic):       x1 -> 1.00x, x2 -> 1.15x
+ * - Tier 2 (Acrobatic 360): x3 -> 1.45x, x4 -> 1.65x
+ * - Tier 3 (Overdrive 540): x5 -> 1.95x, x6 -> 2.15x
+ * - Tier 4 (Apex 720):      x7 -> 2.35x, x8 -> 2.50x
+ */
+const COMBO_TIER_DAMAGE_TABLE = [1.0, 1.15, 1.45, 1.65, 1.95, 2.15, 2.35, 2.5] as const;
+
+export function comboDamageMultiplier(comboMultiplier: number): number {
+  const idx = Math.max(0, Math.min(COMBO_TIER_DAMAGE_TABLE.length - 1, Math.floor(comboMultiplier) - 1));
+  return COMBO_TIER_DAMAGE_TABLE[idx];
+}
+
+export function getTrickTierAccentHex(tier: TrickTier, baseHex: string): string {
+  switch (tier) {
+    case 4:
+      return '#ffe08a';
+    case 3:
+      return '#ff9f43';
+    case 2:
+      return '#67e8f9';
+    default:
+      return baseHex;
+  }
+}
+
+export type SquadMemberId =
+  | 'wai'
+  | 'keyholder_son'
+  | 'calex'
+  | 'water_veteran';
+
+export interface SquadMemberHudInfo {
+  id: SquadMemberId;
+  name: string;
+  role: string;
+  element: ElementStanceId;
+  colorHex: string;
+  statusLabel: string;
+  activeFlash: boolean;
+}
+
 export type BossStageMarkerKind = 'rail' | 'wall' | 'surge';
 
 export interface BossStageMarker {
@@ -172,9 +237,16 @@ export interface CombatHudSnapshot {
   bestCombo: number;
   pendingComboPoints: number;
   comboMultiplier: number;
+  comboTier: TrickTier;
+  comboDamageMult: number;
+  comboGraceRatio: number; // 0..1 remaining grace meter
+  comboSource: 'gear' | 'bike';
   currentTrickLabel: string;
   trickFeed: string[];
   comboBankedFlash: number;
+  // Canon 3-person squad state
+  squadName: string;
+  squadMembers: SquadMemberHudInfo[];
   // Colosseum Trial & Confined Boss Arena Mode state
   trialActive: boolean;
   bossArenaActive: boolean;

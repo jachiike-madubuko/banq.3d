@@ -1,5 +1,6 @@
-import { Compass, DoorOpen, Layers, MapPin, X } from 'lucide-react';
+import { Check, Compass, Copy, DoorOpen, Layers, MapPin, RefreshCw, X } from 'lucide-react';
 import { useState } from 'react';
+import { CHARACTER_MODEL_PROMPTS } from '../canon/characterModelPrompts';
 import {
   BANQ_REGIONS,
   CANON_NOTES,
@@ -21,9 +22,10 @@ interface WorldAtlasDrawerProps {
   onTeleport: (region: RegionId) => void;
   onSetStoryState: (state: StoryStateId) => void;
   onTeleportLocation: (locationId: string) => void;
+  onReloadGlbs: () => Promise<number>;
 }
 
-type AtlasTab = 'locations' | 'regions' | 'genesis' | 'myths';
+type AtlasTab = 'locations' | 'regions' | 'genesis' | 'myths' | 'models';
 
 export function WorldAtlasDrawer({
   open,
@@ -35,8 +37,32 @@ export function WorldAtlasDrawer({
   onTeleport,
   onSetStoryState,
   onTeleportLocation,
+  onReloadGlbs,
 }: WorldAtlasDrawerProps) {
   const [tab, setTab] = useState<AtlasTab>('locations');
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [glbStatus, setGlbStatus] = useState<string>('');
+  const [scanningGlbs, setScanningGlbs] = useState(false);
+
+  const handleCopyPrompt = (id: string, prompt: string) => {
+    navigator.clipboard?.writeText(prompt).catch(() => {});
+    setCopiedId(id);
+    window.setTimeout(() => setCopiedId((cur) => (cur === id ? null : cur)), 1600);
+  };
+
+  const handleScanGlbs = async () => {
+    setScanningGlbs(true);
+    try {
+      const count = await onReloadGlbs();
+      setGlbStatus(
+        count > 0
+          ? `Loaded ${count} custom .glb character model${count > 1 ? 's' : ''}.`
+          : 'No .glb files found in /public/models/ yet — using sculpted 60 FPS rigs.',
+      );
+    } finally {
+      setScanningGlbs(false);
+    }
+  };
 
   if (!open) return null;
 
@@ -237,11 +263,12 @@ export function WorldAtlasDrawer({
 
       {/* Canon Section Tabs */}
       <div className="px-6 pt-3 pb-2 border-b border-white/10">
-        <div className="flex items-center gap-1 p-1 rounded-lg bg-[#161b26]">
+        <div className="flex items-center gap-1 p-1 rounded-lg bg-[#161b26] overflow-x-auto">
           {(
             [
-              { id: 'locations', label: `Locations (${STORY_LOCATIONS.length})` },
+              { id: 'locations', label: `Places (${STORY_LOCATIONS.length})` },
               { id: 'regions', label: 'Nations' },
+              { id: 'models', label: '3D Models' },
               { id: 'genesis', label: 'Genesis' },
               { id: 'myths', label: 'Myths' },
             ] as const
@@ -369,6 +396,83 @@ export function WorldAtlasDrawer({
               <p className="text-xs leading-relaxed text-[#cfd3dd] mt-2">
                 {CANON_NOTES.pillarsRule}
               </p>
+            </div>
+          </div>
+        )}
+
+        {tab === 'models' && (
+          <div className="space-y-4">
+            <div className="rounded-lg bg-[#141a27] border border-white/10 p-3 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="font-display text-xs font-semibold uppercase tracking-wider text-[#e8c170]">
+                  60 FPS Sculpted Rigs + Drop-In .GLB Slot
+                </h3>
+                <button
+                  type="button"
+                  onClick={handleScanGlbs}
+                  disabled={scanningGlbs}
+                  className="inline-flex items-center gap-1.5 h-7 px-2.5 rounded-md bg-[#232e44] hover:bg-[#2d3b56] border border-white/14 text-[11px] font-medium text-[#f4f1ea] whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-55"
+                >
+                  <RefreshCw className={`w-3 h-3 text-[#7eeeff] ${scanningGlbs ? 'animate-spin' : ''}`} />
+                  Scan Drop-Ins
+                </button>
+              </div>
+              <p className="text-[11px] leading-relaxed text-[#c6cbd6]">
+                Characters run on lean sculpted procedural rigs for locked 60 FPS with 3-person squads. To upgrade any fighter further, generate a low/mid-poly model using the prompts below, save it to the listed <code className="text-[#e8c170]">/public/models/*.glb</code> path, and click Scan Drop-Ins.
+              </p>
+              {glbStatus && (
+                <p className="font-mono-tabular text-[10px] text-[#7eeeff] pt-0.5">
+                  {glbStatus}
+                </p>
+              )}
+            </div>
+
+            <div className="space-y-2.5">
+              {CHARACTER_MODEL_PROMPTS.map((item) => {
+                const isCopied = copiedId === item.id;
+                return (
+                  <div
+                    key={item.id}
+                    className="rounded-lg bg-[#141925] border border-white/10 p-3 space-y-1.5"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <h4
+                          className="font-display text-xs font-semibold tracking-wide"
+                          style={{ color: item.accentHex }}
+                        >
+                          {item.name}
+                        </h4>
+                        <p className="text-[10px] text-[#98a1b3]">{item.squad}</p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleCopyPrompt(item.id, item.prompt)}
+                        className="inline-flex items-center gap-1 h-7 px-2.5 rounded-md bg-[#1e2638] hover:bg-[#29344c] border border-white/12 text-[11px] font-medium text-[#f4f1ea] whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        {isCopied ? (
+                          <>
+                            <Check className="w-3 h-3 text-[#4ade80]" />
+                            Copied
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="w-3 h-3 text-[#e8c170]" />
+                            Copy Prompt
+                          </>
+                        )}
+                      </button>
+                    </div>
+                    <div className="flex items-center justify-between gap-2 font-mono-tabular text-[10px] text-[#8d96aa]">
+                      <span>{item.filePath}</span>
+                      <span>{item.targetBudget}</span>
+                    </div>
+                    <p className="text-[11px] leading-relaxed text-[#cfd4df] bg-[#0e131d] rounded-md p-2 border border-white/6">
+                      {item.prompt}
+                    </p>
+                  </div>
+                );
+              })}
             </div>
           </div>
         )}
