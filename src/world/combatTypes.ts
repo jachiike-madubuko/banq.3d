@@ -180,6 +180,209 @@ export interface SquadMemberHudInfo {
   colorHex: string;
   statusLabel: string;
   activeFlash: boolean;
+  onBike?: boolean;
+}
+
+export type TeamComboId =
+  | 'steam_fold'
+  | 'molten_ledger'
+  | 'origami_bastion'
+  | 'cyclone_chain'
+  | 'quantum_monsoon'
+  | 'tri_convergence';
+
+export type TeamComboBonusEffect =
+  | 'slow_aoe'
+  | 'stagger_shatter'
+  | 'heal_shield'
+  | 'vortex_pull'
+  | 'cooldown_surge'
+  | 'tri_prism';
+
+export interface TeamComboSpec {
+  id: TeamComboId;
+  name: string;
+  shortTag: string;
+  multiplier: number;
+  primaryHex: string;
+  secondaryHex: string;
+  tertiaryHex?: string;
+  bonusEffect: TeamComboBonusEffect;
+  bonusLabel: string;
+}
+
+export const TEAM_COMBO_SPECS: Record<TeamComboId, TeamComboSpec> = {
+  steam_fold: {
+    id: 'steam_fold',
+    name: 'STEAM-FOLD DETONATION',
+    shortTag: 'STEAM-FOLD',
+    multiplier: 1.45,
+    primaryHex: '#ff5a2c',
+    secondaryHex: '#2dd4e8',
+    bonusEffect: 'slow_aoe',
+    bonusLabel: 'SUPERHEATED VAPOR · AOE SLOW',
+  },
+  molten_ledger: {
+    id: 'molten_ledger',
+    name: 'MOLTEN LEDGER SHATTER',
+    shortTag: 'MOLTEN LEDGER',
+    multiplier: 1.5,
+    primaryHex: '#ff6b35',
+    secondaryHex: '#78c86e',
+    bonusEffect: 'stagger_shatter',
+    bonusLabel: 'MAGMA-STONE BREAK · +36 STAGGER',
+  },
+  origami_bastion: {
+    id: 'origami_bastion',
+    name: 'ORIGAMI BASTION CRUSH',
+    shortTag: 'BASTION CRUSH',
+    multiplier: 1.4,
+    primaryHex: '#2dd4e8',
+    secondaryHex: '#e8b84b',
+    bonusEffect: 'heal_shield',
+    bonusLabel: 'LIQUID-STONE MEND · +12 HP & GUARD',
+  },
+  cyclone_chain: {
+    id: 'cyclone_chain',
+    name: 'CYCLONE CHAIN VORTEX',
+    shortTag: 'CYCLONE CHAIN',
+    multiplier: 1.48,
+    primaryHex: '#8e9cff',
+    secondaryHex: '#e8b84b',
+    bonusEffect: 'vortex_pull',
+    bonusLabel: 'VACUUM RING · PULLS RIVALS INWARD',
+  },
+  quantum_monsoon: {
+    id: 'quantum_monsoon',
+    name: 'QUANTUM MONSOON SURGE',
+    shortTag: 'MONSOON SURGE',
+    multiplier: 1.42,
+    primaryHex: '#8e9cff',
+    secondaryHex: '#38bdf8',
+    bonusEffect: 'cooldown_surge',
+    bonusLabel: 'STORM-MIST · COOLDOWN SHAVE + BINDING',
+  },
+  tri_convergence: {
+    id: 'tri_convergence',
+    name: 'TRI-CONVERGENCE FINISHER',
+    shortTag: 'TRI-CONVERGENCE',
+    multiplier: 2.15,
+    primaryHex: '#ffe08a',
+    secondaryHex: '#ff6b35',
+    tertiaryHex: '#38bdf8',
+    bonusEffect: 'tri_prism',
+    bonusLabel: '3-PERSON PRISM BLAST · GUARD SHATTER',
+  },
+};
+
+export function resolveTeamCombo(
+  playerElement: ElementStanceId,
+  squadElements: ElementStanceId[],
+): TeamComboSpec {
+  if (squadElements.length >= 2) {
+    return TEAM_COMBO_SPECS.tri_convergence;
+  }
+  const allyEl = squadElements[0] ?? 'water_nano';
+  const pair = new Set<ElementStanceId>([playerElement, allyEl]);
+  if (pair.has('fire_ai') && pair.has('water_nano')) return TEAM_COMBO_SPECS.steam_fold;
+  if (pair.has('fire_ai') && pair.has('earth_chain')) return TEAM_COMBO_SPECS.molten_ledger;
+  if (pair.has('air_quantum') && pair.has('earth_chain')) return TEAM_COMBO_SPECS.cyclone_chain;
+  if (pair.has('air_quantum') && pair.has('water_nano')) return TEAM_COMBO_SPECS.quantum_monsoon;
+  if (pair.has('water_nano') && pair.has('earth_chain')) return TEAM_COMBO_SPECS.origami_bastion;
+  // Same-element resonance fallback
+  if (playerElement === 'water_nano') return TEAM_COMBO_SPECS.quantum_monsoon;
+  if (playerElement === 'earth_chain') return TEAM_COMBO_SPECS.molten_ledger;
+  if (playerElement === 'air_quantum') return TEAM_COMBO_SPECS.cyclone_chain;
+  return TEAM_COMBO_SPECS.steam_fold;
+}
+
+export interface TeamComboCallout {
+  id: TeamComboId;
+  name: string;
+  multiplier: number;
+  participants: string;
+  bonusLabel: string;
+  primaryHex: string;
+  secondaryHex: string;
+  tertiaryHex?: string;
+}
+
+export type RivalCrewKind = 'biker_gang' | 'urban_squad';
+export type RivalCrewTier = 1 | 2 | 3 | 4;
+
+export interface RivalMemberHudInfo {
+  id: number;
+  name: string;
+  role: string;
+  element: ElementStanceId;
+  colorHex: string;
+  hp: number;
+  maxHp: number;
+  stagger: number;
+  maxStagger: number;
+  staggered: boolean;
+  dead: boolean;
+  isCaptain: boolean;
+  mounted: boolean;
+  telegraphing: boolean;
+}
+
+export interface RivalEncounterHudInfo {
+  crewId: string;
+  crewName: string;
+  subtitle: string;
+  kind: RivalCrewKind;
+  tier: RivalCrewTier;
+  tierLabel: string;
+  accentHex: string;
+  members: RivalMemberHudInfo[];
+  linkAttackTelegraph: boolean;
+  linkAttackLabel: string;
+  distanceM: number;
+  bearingDeg: number;
+  rangeBand: 'melee' | 'mid' | 'rail';
+  bikeFightAllowed: boolean;
+}
+
+export interface RivalCrewMinimapMarker {
+  id: string;
+  name: string;
+  kind: RivalCrewKind;
+  tier: RivalCrewTier;
+  x: number;
+  z: number;
+  accentHex: string;
+  defeated: boolean;
+  active: boolean;
+}
+
+export interface NearbyRivalPrompt {
+  crewId: string;
+  crewName: string;
+  kind: RivalCrewKind;
+  tier: RivalCrewTier;
+  accentHex: string;
+  distanceM: number;
+}
+
+export interface RivalTrackerEntry {
+  crewId: string;
+  crewName: string;
+  subtitle: string;
+  kind: RivalCrewKind;
+  tier: RivalCrewTier;
+  tierLabel: string;
+  accentHex: string;
+  squadSize: number;
+  aliveCount: number;
+  distanceM: number;
+  bearingDeg: number; // -180..180 relative to player facing (0 = ahead)
+  cardinalDir: string; // N, NE, E, SE, S, SW, W, NW
+  patrolling: boolean;
+  mountedOnBikes: boolean;
+  engaged: boolean;
+  defeated: boolean;
+  inPullUpRange: boolean;
 }
 
 export type BossStageMarkerKind = 'rail' | 'wall' | 'surge';
@@ -215,6 +418,20 @@ export interface BossHudInfo {
   rangeBand: 'melee' | 'mid' | 'rail';
 }
 
+export interface LockedTargetHudInfo {
+  enemyId: number;
+  name: string;
+  hp: number;
+  maxHp: number;
+  distanceM: number;
+  element: ElementStanceId;
+  colorHex: string;
+  screenX: number; // 0..1 normalized viewport X
+  screenY: number; // 0..1 normalized viewport Y
+  inFront: boolean;
+  motionTag: 'GRINDING' | 'WALL-RIDING' | 'BIKE' | '';
+}
+
 export interface CombatHudSnapshot {
   shellMode: GameShellMode;
   activeCharacter: CharacterId;
@@ -223,6 +440,7 @@ export interface CombatHudSnapshot {
   hp: number;
   maxHp: number;
   bindingCharge: number; // 0-100
+  squadSyncCharge: number; // 0-100 (G manual Tri-Convergence Finisher)
   skillCooldown: number; // seconds remaining
   skillMaxCooldown: number;
   heavyCooldown: number;
@@ -244,13 +462,16 @@ export interface CombatHudSnapshot {
   currentTrickLabel: string;
   trickFeed: string[];
   comboBankedFlash: number;
-  // Canon 3-person squad state
+  // Canon 3-person squad & Team Combo Pulse state
   squadName: string;
   squadMembers: SquadMemberHudInfo[];
-  // Colosseum Trial & Confined Boss Arena Mode state
+  teamComboCallout: TeamComboCallout | null;
+  // Colosseum Trial, Boss Arena Mode & 3v3 Rival Squad Arena state
   trialActive: boolean;
   bossArenaActive: boolean;
   bossLockOn: boolean;
+  enemyLockOn: boolean;
+  lockedTarget: LockedTargetHudInfo | null;
   inColosseumZone: boolean;
   waveIndex: number; // 1..5
   totalWaves: number;
@@ -260,6 +481,11 @@ export interface CombatHudSnapshot {
   waveBanner: string;
   stageBanner: string;
   boss: BossHudInfo | null;
+  rivalEncounter: RivalEncounterHudInfo | null;
+  rivalCrewsDefeated: number;
+  rivalCrewsTotal: number;
+  nearbyRivalPrompt: NearbyRivalPrompt | null;
+  rivalTracker: RivalTrackerEntry[];
   stageMarkers: BossStageMarker[];
   sfxMuted: boolean;
 }

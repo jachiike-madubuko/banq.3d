@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { BanqCombatSystem, CombatEvents } from './combatSystem';
+import { BanqCombatSystem, CombatEvents, SquadHitSource } from './combatSystem';
 import {
   CharacterId,
   ELEMENT_CONFIGS,
@@ -13,14 +13,30 @@ import {
   SquadFollowerRig,
   tryAttachDropInGlb,
 } from './fighterModels';
+import { HoverBikeMesh } from './hoverBike';
 import { clamp } from './noise';
 import { PainterlyUniforms } from './painterly';
 import { PlayerTraversalSync } from './player';
+import { RavePulseEnvelope } from './regions/myceliumRave';
 import { groundHeightAt, WATER_LEVEL } from './terrain';
 import { ProceduralTextures } from './textures';
 import { WorldTrickPark } from './trickPark';
 
-type SquadMotionMode = 'skating' | 'grinding' | 'wallriding' | 'airborne';
+export interface SquadProgressionBonuses {
+  memberDamageMult: Record<SquadMemberId, number>;
+  memberCooldownScale: Record<SquadMemberId, number>;
+  waiBonusHeal: number;
+}
+
+export interface SquadCavernOptions {
+  inCavern: boolean;
+  center: THREE.Vector3;
+  radius: number;
+  playerDancing: boolean;
+  ravePulse?: RavePulseEnvelope;
+}
+
+type SquadMotionMode = 'skating' | 'grinding' | 'wallriding' | 'airborne' | 'bike';
 
 interface SquadMemberState {
   id: SquadMemberId;
@@ -33,6 +49,16 @@ interface SquadMemberState {
   sideOffset: number; // -1 left wing, +1 right wing
   backOffset: number;
   rig: SquadFollowerRig;
+  bike: HoverBikeMesh;
+  onBike: boolean;
+  bikePos: THREE.Vector3;
+  bikeVel: THREE.Vector3;
+  bikeYaw: number;
+  bikeBank: number;
+  bikePitch: number;
+  bikeFireCooldown: number;
+  finisherLungeTimer: number;
+  finisherTargetPos: THREE.Vector3;
   pos: THREE.Vector3;
   vel: THREE.Vector3;
   yaw: number;
@@ -79,6 +105,8 @@ const _targetPos = new THREE.Vector3();
 const _enemyPos = new THREE.Vector3();
 const _railPos = new THREE.Vector3();
 const _railTan = new THREE.Vector3();
+const _seatPos = new THREE.Vector3();
+const _seatQuat = new THREE.Quaternion();
 
 /**
  * Kinetic 3-Person Canon Tournament Squad Manager:
@@ -161,6 +189,19 @@ export class CanonSquadManager {
       rig.root.visible = s.owner === this.activeLeader;
       this.group.add(rig.root);
 
+      const isWater = s.element === 'water_nano';
+      const bike = new HoverBikeMesh(textures, painterly, {
+        hullHex: isWater ? '#1a2e42' : '#2a3529',
+        chassisHex: '#121822',
+        trimHex: isWater ? '#94d9eb' : '#d6b15c',
+        accentHex: s.colorHex,
+        includeLight: false,
+        castShadows: false,
+        scale: 0.92,
+      });
+      bike.root.visible = false;
+      this.group.add(bike.root);
+
       this.members.push({
         id: s.id,
         owner: s.owner,
@@ -172,6 +213,16 @@ export class CanonSquadManager {
         sideOffset: s.sideOffset,
         backOffset: s.backOffset,
         rig,
+        bike,
+        onBike: false,
+        bikePos: new THREE.Vector3(s.sideOffset, 4, 28 + s.backOffset),
+        bikeVel: new THREE.Vector3(),
+        bikeYaw: 0,
+        bikeBank: 0,
+        bikePitch: 0,
+        bikeFireCooldown: 0.7 + s.slotIndex * 0.45,
+        finisherLungeTimer: 0,
+        finisherTargetPos: new THREE.Vector3(),
         pos: new THREE.Vector3(s.sideOffset, 3, 28 + s.backOffset),
         vel: new THREE.Vector3(),
         yaw: 0,
@@ -211,6 +262,12 @@ export class CanonSquadManager {
     m.grindingRailIdx = -1;
     m.mirroringPlayerRail = false;
     m.wallRiding = false;
+    m.onBike = false;
+    m.bike.root.visible = false;
+    m.bike.bodyPivot.rotation.set(0, 0, 0);
+    m.rig.setGearVisible(true);
+    m.rig.contactShadow.visible = true;
+    m.rig.root.quaternion.identity();
     m.mode = 'skating';
     m.onGround = true;
     m.flipAnimTimer = 0;
@@ -236,20 +293,25 @@ export class CanonSquadManager {
     for (const m of this.members) {
       const active = m.owner === leader;
       m.rig.root.visible = active;
-      if (active) {
-        this.resetMemberKinetic(m);
-        const px = leaderPos.x + rightX * m.sideOffset + backX * m.backOffset;
-        const pz = leaderPos.z + rightZ * m.sideOffset + backZ * m.backOffset;
-        const py = Math.max(groundHeightAt(px, pz), WATER_LEVEL + 0.15, leaderPos.y - 0.5);
-        m.pos.set(px, py, pz);
-        m.vel.set(0, 0, 0);
-        m.yaw = leaderYaw;
-        m.rig.root.position.copy(m.pos);
-        m.rig.root.rotation.y = m.yaw;
-        m.statusLabel = 'READY';
-        m.statusFlashTimer = 1.1;
-        combat?.emitSparks(px, py + 1.2, pz, 14, m.colorHex, 11, 5);
+      if (!active) {
+        m.bike.root.visible = false;
+        m.onBike = false;
+        continue;
       }
+      this.resetMemberKinetic(m);
+      const px = leaderPos.x + rightX * m.sideOffset + backX * m.backOffset;
+      const pz = leaderPos.z + rightZ * m.sideOffset + backZ * m.backOffset;
+      const py = Math.max(groundHeightAt(px, pz), WATER_LEVEL + 0.15, leaderPos.y - 0.5);
+      m.pos.set(px, py, pz);
+      m.bikePos.set(px, py + 1.5, pz);
+      m.vel.set(0, 0, 0);
+      m.yaw = leaderYaw;
+      m.bikeYaw = leaderYaw;
+      m.rig.root.position.copy(m.pos);
+      m.rig.root.rotation.set(0, m.yaw, 0);
+      m.statusLabel = 'READY';
+      m.statusFlashTimer = 1.1;
+      combat?.emitSparks(px, py + 1.2, pz, 14, m.colorHex, 11, 5);
     }
   }
 
@@ -273,6 +335,48 @@ export class CanonSquadManager {
     }
   }
 
+  public snapToLeaderInCavern(
+    leaderPos: THREE.Vector3,
+    leaderYaw: number,
+    center: THREE.Vector3,
+    radius: number,
+  ): void {
+    const rightX = Math.cos(leaderYaw);
+    const rightZ = -Math.sin(leaderYaw);
+    const backX = Math.sin(leaderYaw);
+    const backZ = Math.cos(leaderYaw);
+
+    for (const m of this.members) {
+      const active = m.owner === this.activeLeader;
+      m.rig.root.visible = active;
+      if (!active) {
+        m.bike.root.visible = false;
+        m.onBike = false;
+        continue;
+      }
+      this.resetMemberKinetic(m);
+      let px = leaderPos.x + rightX * (m.sideOffset * 0.85) + backX * (m.backOffset * 0.85);
+      let pz = leaderPos.z + rightZ * (m.sideOffset * 0.85) + backZ * (m.backOffset * 0.85);
+      const dxC = px - center.x;
+      const dzC = pz - center.z;
+      const rCav = Math.hypot(dxC, dzC);
+      if (rCav > radius - 6) {
+        const s = (radius - 6) / rCav;
+        px = center.x + dxC * s;
+        pz = center.z + dzC * s;
+      }
+      const distStage = Math.hypot(px - center.x, pz - center.z);
+      const py = center.y + (distStage < 12.2 ? 1.4 : 0);
+      m.pos.set(px, py, pz);
+      m.vel.set(0, 0, 0);
+      m.yaw = leaderYaw;
+      m.rig.root.position.copy(m.pos);
+      m.rig.root.rotation.set(0, m.yaw, 0);
+      m.statusLabel = 'IN RAVE';
+      m.statusFlashTimer = 1.4;
+    }
+  }
+
   public async tryLoadOptionalGlbs(): Promise<number> {
     let loaded = 0;
     for (const m of this.members) {
@@ -293,6 +397,29 @@ export class CanonSquadManager {
       : 'EAST TUNNEL SQUAD';
   }
 
+  public getActiveSquadAttackers(): Array<{ name: string; colorHex: string; pos: THREE.Vector3 }> {
+    return this.members
+      .filter((m) => m.owner === this.activeLeader)
+      .map((m) => ({
+        name: m.name,
+        colorHex: m.colorHex,
+        pos: (m.onBike ? m.bikePos : m.pos).clone(),
+      }));
+  }
+
+  public triggerFinisherVisuals(targetPos: THREE.Vector3, combat: BanqCombatSystem): void {
+    for (const m of this.members) {
+      if (m.owner !== this.activeLeader) continue;
+      m.finisherLungeTimer = 0.62;
+      m.finisherTargetPos.copy(targetPos);
+      m.attackAnimTimer = 0.52;
+      m.statusLabel = 'TRI-CONVERGENCE';
+      m.statusFlashTimer = 2.1;
+      const p = m.onBike ? m.bikePos : m.pos;
+      combat.emitSparks(p.x, p.y + 1.3, p.z, 22, m.colorHex, 18, 7);
+    }
+  }
+
   public getSquadHud(): SquadMemberHudInfo[] {
     return this.members
       .filter((m) => m.owner === this.activeLeader)
@@ -304,6 +431,7 @@ export class CanonSquadManager {
         colorHex: m.colorHex,
         statusLabel: m.statusLabel,
         activeFlash: m.statusFlashTimer > 0,
+        onBike: m.onBike,
       }));
   }
 
@@ -312,7 +440,7 @@ export class CanonSquadManager {
     elapsed: number,
     leaderPos: THREE.Vector3,
     leaderYaw: number,
-    inCavern: boolean,
+    cavernOpts: SquadCavernOptions,
     ridingBike: boolean,
     playerHpRatio: number,
     comboDamageMult: number,
@@ -320,15 +448,121 @@ export class CanonSquadManager {
     combat: BanqCombatSystem,
     trickPark: WorldTrickPark,
     playerSync: PlayerTraversalSync,
+    bonuses?: SquadProgressionBonuses,
   ): SquadUpdateResult {
     const safeDt = Math.min(dt, 0.05);
-    this.group.visible = !inCavern;
-    if (inCavern) return { combatEvents: null, playerHealAmount: 0 };
+    this.group.visible = true;
 
     const rightX = Math.cos(leaderYaw);
     const rightZ = -Math.sin(leaderYaw);
     const backX = Math.sin(leaderYaw);
     const backZ = Math.cos(leaderYaw);
+
+    // =========================================================================
+    // SUBTERRANEAN SANCTUARY / UNDERGROUND RAVE MODE: SQUADMATES STAY & DANCE!
+    // =========================================================================
+    if (cavernOpts.inCavern) {
+      const pulse = cavernOpts.ravePulse ?? {
+        beat: Math.exp(-(((elapsed * 140) / 60) % 1) * 7),
+        bass: 0.6,
+        mid: 0.5,
+        high: 0.4,
+        phase: (elapsed * 140) / 60,
+      };
+      const beatWave = Math.sin(pulse.phase * Math.PI);
+
+      for (const m of this.members) {
+        const active = m.owner === this.activeLeader;
+        m.rig.root.visible = active;
+        m.bike.root.visible = false;
+        m.onBike = false;
+        if (!active) continue;
+
+        if (m.statusFlashTimer > 0) {
+          m.statusFlashTimer = Math.max(0, m.statusFlashTimer - safeDt);
+        }
+
+        // If far from cavern floor (e.g. just swapped characters inside rave), snap onto cavern floor
+        if (Math.abs(m.pos.y - cavernOpts.center.y) > 25) {
+          m.pos.set(
+            leaderPos.x + rightX * (m.sideOffset * 0.8),
+            leaderPos.y,
+            leaderPos.z + rightZ * (m.sideOffset * 0.8),
+          );
+          m.vel.set(0, 0, 0);
+        }
+
+        const desiredX = leaderPos.x + rightX * (m.sideOffset * 0.82) + backX * (m.backOffset * 0.8);
+        const desiredZ = leaderPos.z + rightZ * (m.sideOffset * 0.82) + backZ * (m.backOffset * 0.8);
+        const dx = desiredX - m.pos.x;
+        const dz = desiredZ - m.pos.z;
+        const dist = Math.hypot(dx, dz);
+
+        if (dist > 0.9) {
+          const spd = Math.min(18, dist * 4.0);
+          m.vel.x = THREE.MathUtils.damp(m.vel.x, (dx / dist) * spd, 7.5, safeDt);
+          m.vel.z = THREE.MathUtils.damp(m.vel.z, (dz / dist) * spd, 7.5, safeDt);
+        } else {
+          m.vel.x = THREE.MathUtils.damp(m.vel.x, 0, 8.0, safeDt);
+          m.vel.z = THREE.MathUtils.damp(m.vel.z, 0, 8.0, safeDt);
+        }
+
+        m.pos.x += m.vel.x * safeDt;
+        m.pos.z += m.vel.z * safeDt;
+
+        // Clamp within cavern perimeter
+        const cdx = m.pos.x - cavernOpts.center.x;
+        const cdz = m.pos.z - cavernOpts.center.z;
+        const rCav = Math.hypot(cdx, cdz);
+        if (rCav > cavernOpts.radius - 5.5) {
+          const s = (cavernOpts.radius - 5.5) / rCav;
+          m.pos.x = cavernOpts.center.x + cdx * s;
+          m.pos.z = cavernOpts.center.z + cdz * s;
+        }
+        const distStage = Math.hypot(m.pos.x - cavernOpts.center.x, m.pos.z - cavernOpts.center.z);
+        const targetFloorY = cavernOpts.center.y + (distStage < 12.2 ? 1.4 : 0);
+        m.pos.y = THREE.MathUtils.damp(m.pos.y, targetFloorY, 10, safeDt);
+
+        const horizSpd = Math.hypot(m.vel.x, m.vel.z);
+        const shouldDance = cavernOpts.playerDancing || (horizSpd < 1.1 && distStage < 28);
+
+        if (shouldDance) {
+          m.rig.setGearVisible(false);
+          m.statusLabel = 'DANCING';
+          const faceStageYaw = Math.atan2(-(cavernOpts.center.x - m.pos.x), -(cavernOpts.center.z - m.pos.z));
+          const yDiff = Math.atan2(Math.sin(faceStageYaw - m.yaw), Math.cos(faceStageYaw - m.yaw));
+          m.yaw += yDiff * (1 - Math.exp(-6 * safeDt));
+
+          const phaseOff = m.slotIndex * 1.4;
+          const sway = Math.sin(pulse.phase * Math.PI + phaseOff);
+          m.rig.bodyPivot.position.y = pulse.beat * 0.28 + Math.abs(sway) * 0.06;
+          m.rig.bodyPivot.rotation.set(pulse.beat * 0.08, sway * 0.16, sway * 0.18);
+          m.rig.leftArm.rotation.set(-2.1 + sway * 0.55, 0, 0.38);
+          m.rig.rightArm.rotation.set(-2.1 - sway * 0.55, 0, -0.38);
+          m.rig.leftBoot.position.set(-0.2, 0.34, 0);
+          m.rig.rightBoot.position.set(0.2, 0.34, 0);
+        } else {
+          m.rig.setGearVisible(true);
+          m.statusLabel = 'IN RAVE';
+          if (horizSpd > 0.6) {
+            const moveYaw = Math.atan2(-m.vel.x, -m.vel.z);
+            const yDiff = Math.atan2(Math.sin(moveYaw - m.yaw), Math.cos(moveYaw - m.yaw));
+            m.yaw += yDiff * (1 - Math.exp(-9 * safeDt));
+          }
+          m.walkCycle += safeDt * (horizSpd * 0.65 + 1.4);
+          const swing = Math.sin(m.walkCycle) * Math.min(1, horizSpd / 12);
+          m.rig.bodyPivot.position.y = Math.abs(swing) * 0.08;
+          m.rig.bodyPivot.rotation.set(0.05, 0, 0);
+          m.rig.leftArm.rotation.set(-swing * 0.7, 0, 0.32);
+          m.rig.rightArm.rotation.set(swing * 0.7, 0, -0.32);
+        }
+
+        m.rig.root.position.copy(m.pos);
+        m.rig.root.rotation.set(0, m.yaw, 0);
+      }
+
+      return { combatEvents: null, playerHealAmount: 0 };
+    }
 
     let mergedEv: CombatEvents | null = null;
     let playerHealAmount = 0;
@@ -336,19 +570,25 @@ export class CanonSquadManager {
     for (const m of this.members) {
       const active = m.owner === this.activeLeader;
       m.rig.root.visible = active;
-      if (!active) continue;
+      if (!active) {
+        m.bike.root.visible = false;
+        continue;
+      }
 
       if (m.attackCooldown > 0) m.attackCooldown = Math.max(0, m.attackCooldown - safeDt);
+      if (m.bikeFireCooldown > 0) m.bikeFireCooldown = Math.max(0, m.bikeFireCooldown - safeDt);
       if (m.healCooldown > 0) m.healCooldown = Math.max(0, m.healCooldown - safeDt);
       if (m.attackAnimTimer > 0) m.attackAnimTimer = Math.max(0, m.attackAnimTimer - safeDt);
+      if (m.finisherLungeTimer > 0) m.finisherLungeTimer = Math.max(0, m.finisherLungeTimer - safeDt);
       if (m.railRegrabCooldown > 0) m.railRegrabCooldown = Math.max(0, m.railRegrabCooldown - safeDt);
       if (m.wallRegrabCooldown > 0) m.wallRegrabCooldown = Math.max(0, m.wallRegrabCooldown - safeDt);
       if (m.flipAnimTimer > 0) m.flipAnimTimer = Math.max(0, m.flipAnimTimer - safeDt);
       if (m.statusFlashTimer > 0) {
         m.statusFlashTimer = Math.max(0, m.statusFlashTimer - safeDt);
         if (m.statusFlashTimer === 0) {
-          m.statusLabel =
-            m.mode === 'grinding'
+          m.statusLabel = m.onBike
+            ? 'HOVER BIKE'
+            : m.mode === 'grinding'
               ? 'GRINDING'
               : m.mode === 'wallriding'
                 ? 'WALL RIDE'
@@ -356,8 +596,161 @@ export class CanonSquadManager {
         }
       }
 
-      // 1. Autonomous Combat Support (scales with unified comboDamageMult & comboTier!)
-      const engageRange = ridingBike ? 22 : 34;
+      // =======================================================================
+      // 0. SQUADMATE HOVER BIKE SUMMON, V-WING FORMATION, MIRRORED TRICKS & BOLTS!
+      // =======================================================================
+      if (ridingBike || playerSync.ridingBike) {
+        const bYaw = playerSync.bikeYaw;
+        const bRightX = Math.cos(bYaw);
+        const bRightZ = -Math.sin(bYaw);
+        const bBackX = Math.sin(bYaw);
+        const bBackZ = Math.cos(bYaw);
+        const wingLat = m.sideOffset * 1.95;
+        const wingBack = m.backOffset * 2.15;
+        const wingAlt = 0.35 + m.slotIndex * 0.25;
+
+        const desiredX = playerSync.bikePos.x + bRightX * wingLat + bBackX * wingBack;
+        const desiredZ = playerSync.bikePos.z + bRightZ * wingLat + bBackZ * wingBack;
+        const groundY = Math.max(groundHeightAt(desiredX, desiredZ), WATER_LEVEL) + 1.65;
+        const desiredY = Math.max(groundY, playerSync.bikePos.y + wingAlt);
+
+        if (!m.onBike) {
+          m.onBike = true;
+          m.mode = 'bike';
+          m.grindingRailIdx = -1;
+          m.wallRiding = false;
+          m.mirroringPlayerRail = false;
+          m.rig.setGearVisible(false);
+          m.rig.contactShadow.visible = false;
+          m.bike.root.visible = true;
+          m.bikePos.set(desiredX, desiredY, desiredZ);
+          m.bikeYaw = bYaw;
+          m.bikeBank = playerSync.bikeBank;
+          m.bikePitch = playerSync.bikePitch;
+          m.statusLabel = 'HOVER BIKE';
+          m.statusFlashTimer = 1.4;
+          combat.emitSparks(desiredX, desiredY, desiredZ, 18, m.colorHex, 15, 6);
+        }
+
+        // Warp cleanly into V-wing if too far away
+        if (m.bikePos.distanceTo(playerSync.bikePos) > 88) {
+          m.bikePos.set(desiredX, desiredY, desiredZ);
+        } else {
+          const followDamp = playerSync.bikeBoosting ? 8.2 : 6.2;
+          m.bikePos.x = THREE.MathUtils.damp(m.bikePos.x, desiredX, followDamp, safeDt);
+          m.bikePos.y = THREE.MathUtils.damp(m.bikePos.y, desiredY, followDamp, safeDt);
+          m.bikePos.z = THREE.MathUtils.damp(m.bikePos.z, desiredZ, followDamp, safeDt);
+        }
+
+        const yawDiff = Math.atan2(Math.sin(bYaw - m.bikeYaw), Math.cos(bYaw - m.bikeYaw));
+        m.bikeYaw += yawDiff * (1 - Math.exp(-9.5 * safeDt));
+        m.bikeBank = THREE.MathUtils.damp(m.bikeBank, playerSync.bikeBank, 9, safeDt);
+        m.bikePitch = THREE.MathUtils.damp(m.bikePitch, playerSync.bikePitch, 9, safeDt);
+
+        const hoverBob = Math.sin(elapsed * 3.8 + m.slotIndex * 1.9) * 0.14;
+        m.bike.root.position.set(m.bikePos.x, m.bikePos.y + hoverBob, m.bikePos.z);
+        m.bike.root.rotation.order = 'YXZ';
+        m.bike.root.rotation.set(m.bikePitch, m.bikeYaw, m.bikeBank);
+
+        // Mirror player's active aerial Hover-Bike tricks with sleek 0.06s wingman stagger!
+        if (playerSync.bikeTrickTimer > 0 && playerSync.bikeTrickDuration > 0.05) {
+          const rawP = 1 - playerSync.bikeTrickTimer / playerSync.bikeTrickDuration;
+          const p = clamp(rawP - m.slotIndex * 0.06, 0, 1);
+          const turns = Math.max(1, playerSync.bikeTrickTurns);
+          const dir = playerSync.bikeTrickDir || 1;
+          const style = playerSync.bikeTrickStyle;
+          if (style === 'board') {
+            m.bike.bodyPivot.rotation.set(0, 0, p * Math.PI * 2 * turns * dir);
+          } else if (style === 'backflip' || style === 'double_backflip') {
+            m.bike.bodyPivot.rotation.set(p * Math.PI * 2 * turns, 0, Math.sin(p * Math.PI) * 0.25 * dir);
+          } else if (style === 'spin') {
+            m.bike.bodyPivot.rotation.set(Math.sin(p * Math.PI) * 0.24, p * Math.PI * 2 * turns * dir, Math.sin(p * Math.PI) * 0.35 * dir);
+          } else {
+            m.bike.bodyPivot.rotation.set(p * Math.PI * 2, p * Math.PI * 2 * dir, p * Math.PI * 2 * dir);
+          }
+          if (m.statusFlashTimer <= 0.15) {
+            m.statusLabel = 'SQUAD TRICK';
+            m.statusFlashTimer = 0.6;
+          }
+        } else {
+          m.bike.bodyPivot.rotation.x = THREE.MathUtils.damp(m.bike.bodyPivot.rotation.x, 0, 12, safeDt);
+          m.bike.bodyPivot.rotation.y = THREE.MathUtils.damp(m.bike.bodyPivot.rotation.y, 0, 12, safeDt);
+          m.bike.bodyPivot.rotation.z = THREE.MathUtils.damp(m.bike.bodyPivot.rotation.z, 0, 12, safeDt);
+        }
+
+        const speedRatio = clamp(playerSync.bikeVel.length() / 56, 0.25, 1.0);
+        const altAbove = Math.max(0.5, m.bikePos.y - (groundY - 1.65));
+        m.bike.updateVisuals(elapsed, speedRatio, playerSync.bikeBoosting, altAbove, true);
+        m.bike.root.updateMatrixWorld(true);
+
+        // Seat squadmate cleanly onto their Hover Bike!
+        m.bike.seatAnchor.getWorldPosition(_seatPos);
+        m.bike.seatAnchor.getWorldQuaternion(_seatQuat);
+        m.rig.root.position.copy(_seatPos);
+        m.rig.root.quaternion.copy(_seatQuat);
+        m.rig.bodyPivot.position.set(0, -0.05, 0);
+        m.rig.bodyPivot.rotation.set(0.24, 0, 0);
+        m.rig.leftArm.rotation.set(-0.92, 0, 0.18);
+        m.rig.rightArm.rotation.set(-0.92, 0, -0.18);
+        m.pos.copy(m.bikePos);
+        m.yaw = m.bikeYaw;
+
+        // Hover-Bike Energy Bolt Auto-Fire (tagged with squadSource for mid-air TeamComboPulse!)
+        const mDmgScale = bonuses?.memberDamageMult[m.id] ?? 1;
+        const mCdScale = bonuses?.memberCooldownScale[m.id] ?? 1;
+        if (m.bikeFireCooldown <= 0 && combat.findNearestHostile(m.bikePos, 58, _enemyPos)) {
+          m.bikeFireCooldown = 1.65 * mCdScale;
+          m.statusLabel = 'BIKE VOLLEY';
+          m.statusFlashTimer = 1.1;
+          const src: SquadHitSource = {
+            memberId: m.id,
+            name: m.name,
+            element: m.element,
+            colorHex: m.colorHex,
+            pos: m.bikePos.clone(),
+          };
+          combat.spawnSquadSupportProjectile({
+            origin: m.bikePos.clone().add(new THREE.Vector3(0, 0.45, 0)),
+            target: _enemyPos.clone().add(new THREE.Vector3(0, 1.6, 0)),
+            element: m.element,
+            damage: Math.round(15 * comboDamageMult * mDmgScale),
+            comboTier,
+            damageMult: comboDamageMult,
+            slowTarget: m.element === 'water_nano',
+            colorHex: m.colorHex,
+            speed: 62,
+            squadSource: src,
+          });
+        }
+
+        // Wai still provides nanotech mend mid-flight if needed
+        if (m.id === 'wai' && playerHpRatio < 0.88 && m.healCooldown <= 0) {
+          const healAmt = 8 + (bonuses?.waiBonusHeal ?? 0);
+          m.healCooldown = 8.5 * mCdScale;
+          m.statusLabel = `MEND +${healAmt} HP`;
+          m.statusFlashTimer = 1.6;
+          playerHealAmount += healAmt;
+          combat.emitSparks(playerSync.bikePos.x, playerSync.bikePos.y + 0.8, playerSync.bikePos.z, 14, '#8ff7ff', 12, 5);
+        }
+        continue;
+      } else if (m.onBike) {
+        // Player dismounted -> cleanly stow squadmate Hover Bike & drop onto skates/board!
+        m.onBike = false;
+        m.bike.root.visible = false;
+        m.bike.bodyPivot.rotation.set(0, 0, 0);
+        m.rig.setGearVisible(true);
+        m.rig.contactShadow.visible = true;
+        m.rig.root.quaternion.identity();
+        const dropY = Math.max(groundHeightAt(m.pos.x, m.pos.z), WATER_LEVEL + 0.15);
+        m.pos.y = Math.min(m.pos.y, dropY + 2.5);
+        m.vel.set(0, 0, 0);
+        m.mode = 'skating';
+        m.statusLabel = 'SKATING';
+        combat.emitSparks(m.pos.x, m.pos.y + 1.0, m.pos.z, 12, m.colorHex, 12, 5);
+      }
+
+      // 1. Autonomous Combat Support (scales with unified comboDamageMult & comboTier, tagged with squadSource!)
+      const engageRange = 36;
       const targetEnemy = combat.findNearestHostile(leaderPos, engageRange, _enemyPos);
 
       _targetPos.set(
@@ -366,7 +759,7 @@ export class CanonSquadManager {
         leaderPos.z + rightZ * m.sideOffset + backZ * m.backOffset,
       );
 
-      // Warp cleanly back into formation if player zoomed far ahead on hover bike
+      // Warp cleanly back into formation if player zoomed far ahead
       const distLeader = Math.hypot(m.pos.x - leaderPos.x, m.pos.z - leaderPos.z);
       if (distLeader > 66) {
         this.resetMemberKinetic(m);
@@ -378,7 +771,7 @@ export class CanonSquadManager {
         combat.emitSparks(m.pos.x, m.pos.y + 1.1, m.pos.z, 10, m.colorHex, 10, 4);
       }
 
-      if (targetEnemy && !ridingBike) {
+      if (targetEnemy) {
         const dxE = _enemyPos.x - m.pos.x;
         const dzE = _enemyPos.z - m.pos.z;
         const distE = Math.hypot(dxE, dzE);
@@ -394,68 +787,81 @@ export class CanonSquadManager {
           _enemyPos.z + Math.sin(dirToL) * desiredStandOff,
         );
 
-        // Execute autonomous support strike scaled by unified comboDamageMult & comboTier!
-        if (m.attackCooldown <= 0 && distE < (isMelee ? 7.8 : 24.5)) {
+        // Execute autonomous support strike scaled by unified comboDamageMult, comboTier & RPG skill bonuses!
+        const mDmgScale = bonuses?.memberDamageMult[m.id] ?? 1;
+        const mCdScale = bonuses?.memberCooldownScale[m.id] ?? 1;
+        if (m.attackCooldown <= 0 && distE < (isMelee ? 8.4 : 26.0)) {
           m.attackAnimTimer = 0.36;
           m.yaw = Math.atan2(-dxE, -dzE);
+          const src: SquadHitSource = {
+            memberId: m.id,
+            name: m.name,
+            element: m.element,
+            colorHex: m.colorHex,
+            pos: m.pos.clone(),
+          };
 
           if (m.id === 'wai') {
-            m.attackCooldown = 2.9;
+            m.attackCooldown = 2.5 * mCdScale;
             m.statusLabel = 'NANO ORB';
             m.statusFlashTimer = 1.4;
             combat.spawnSquadSupportProjectile({
               origin: new THREE.Vector3(m.pos.x, m.pos.y + 1.5, m.pos.z),
               target: _enemyPos.clone().add(new THREE.Vector3(0, 1.5, 0)),
               element: 'water_nano',
-              damage: Math.round(14 * comboDamageMult),
+              damage: Math.round(14 * comboDamageMult * mDmgScale),
               comboTier,
               damageMult: comboDamageMult,
               slowTarget: true,
               colorHex: ELEMENT_CONFIGS.water_nano.colorHex,
+              squadSource: src,
             });
           } else if (m.id === 'keyholder_son') {
-            m.attackCooldown = 3.2;
+            m.attackCooldown = 2.8 * mCdScale;
             m.statusLabel = 'LEDGER SLAM';
             m.statusFlashTimer = 1.4;
             const hitEv = combat.applySquadMeleeSupport(
               _enemyPos,
-              5.8,
-              Math.round(19 * comboDamageMult),
+              6.0,
+              Math.round(19 * comboDamageMult * mDmgScale),
               'earth_chain',
               12,
               false,
               comboTier,
               comboDamageMult,
+              src,
             );
             mergedEv = this.mergeCombatEvents(mergedEv, hitEv);
           } else if (m.id === 'calex') {
-            m.attackCooldown = 2.4;
+            m.attackCooldown = 2.2 * mCdScale;
             m.statusLabel = 'FLANK STRIKE';
             m.statusFlashTimer = 1.4;
             const hitEv = combat.applySquadMeleeSupport(
               _enemyPos,
-              5.5,
-              Math.round(16 * comboDamageMult),
+              5.8,
+              Math.round(16 * comboDamageMult * mDmgScale),
               'earth_chain',
               10,
               false,
               comboTier,
               comboDamageMult,
+              src,
             );
             mergedEv = this.mergeCombatEvents(mergedEv, hitEv);
           } else {
-            m.attackCooldown = 3.4;
+            m.attackCooldown = 2.9 * mCdScale;
             m.statusLabel = 'TIDAL PULSE';
             m.statusFlashTimer = 1.4;
             const hitEv = combat.applySquadMeleeSupport(
               m.pos,
-              11.5,
-              Math.round(17 * comboDamageMult),
+              12.0,
+              Math.round(17 * comboDamageMult * mDmgScale),
               'water_nano',
               9,
               true,
               comboTier,
               comboDamageMult,
+              src,
             );
             mergedEv = this.mergeCombatEvents(mergedEv, hitEv);
           }
@@ -464,10 +870,12 @@ export class CanonSquadManager {
 
       // Wai periodic Nanotech Healing Mist when Dante takes damage
       if (m.id === 'wai' && playerHpRatio < 0.9 && m.healCooldown <= 0) {
-        m.healCooldown = 8.5;
-        m.statusLabel = 'MEND +8 HP';
+        const healAmt = 8 + (bonuses?.waiBonusHeal ?? 0);
+        const mCdScale = bonuses?.memberCooldownScale.wai ?? 1;
+        m.healCooldown = 8.5 * mCdScale;
+        m.statusLabel = `MEND +${healAmt} HP`;
         m.statusFlashTimer = 1.8;
-        playerHealAmount += 8;
+        playerHealAmount += healAmt;
         combat.spawnShockRing(leaderPos.x, leaderPos.y + 0.5, leaderPos.z, '#2dd4e8', 0.8, 5.5, 0.5);
         combat.emitSparks(leaderPos.x, leaderPos.y + 1.2, leaderPos.z, 16, '#8ff7ff', 10, 6);
       }
@@ -845,11 +1253,16 @@ export class CanonSquadManager {
     a.cameraShake = Math.max(a.cameraShake, b.cameraShake);
     a.scoreDelta += b.scoreDelta;
     a.bindingDelta += b.bindingDelta;
+    a.squadSyncDelta += b.squadSyncDelta;
+    a.playerHeal += b.playerHeal;
+    a.cooldownShaveSec += b.cooldownShaveSec;
     a.playerDamageTaken += b.playerDamageTaken;
     a.enemyKilled += b.enemyKilled;
     a.sfxHits += b.sfxHits;
     a.sfxHeavyHit = a.sfxHeavyHit || b.sfxHeavyHit;
     a.bossStaggered = a.bossStaggered || b.bossStaggered;
+    if (b.teamComboTriggered) a.teamComboTriggered = b.teamComboTriggered;
+    if (b.rivalCrewDefeatedName) a.rivalCrewDefeatedName = b.rivalCrewDefeatedName;
     return a;
   }
 }

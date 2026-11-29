@@ -8,18 +8,49 @@ import {
   ElementStanceId,
   getTrickTier,
   getTrickTierAccentHex,
+  LockedTargetHudInfo,
+  NearbyRivalPrompt,
+  resolveTeamCombo,
+  RivalCrewKind,
+  RivalCrewMinimapMarker,
+  RivalCrewTier,
+  RivalEncounterHudInfo,
+  RivalMemberHudInfo,
+  RivalTrackerEntry,
+  SquadMemberId,
+  TEAM_COMBO_SPECS,
+  TeamComboCallout,
+  TeamComboSpec,
   TrickTier,
 } from './combatTypes';
+import { HoverBikeMesh } from './hoverBike';
 import { clamp, mulberry32 } from './noise';
 import { applyPainterlyUplift, createContactShadow, PainterlyUniforms } from './painterly';
-import { groundHeightAt } from './terrain';
+import { TeamComboPulse } from './teamComboPulse';
+import { groundHeightAt, WATER_LEVEL } from './terrain';
 import { ProceduralTextures } from './textures';
+import { WorldTrickPark } from './trickPark';
+
+const _parkourRailPos = new THREE.Vector3();
+const _parkourRailTan = new THREE.Vector3();
+const _lockProj = new THREE.Vector3();
+
+export interface SquadHitSource {
+  memberId: SquadMemberId;
+  name: string;
+  element: ElementStanceId;
+  colorHex: string;
+  pos: THREE.Vector3;
+}
 
 export interface CombatEvents {
   hitstopSec: number;
   cameraShake: number;
   scoreDelta: number;
   bindingDelta: number;
+  squadSyncDelta: number;
+  playerHeal: number;
+  cooldownShaveSec: number;
   playerDamageTaken: number;
   enemyKilled: number;
   waveClearedBanner: string;
@@ -29,9 +60,27 @@ export interface CombatEvents {
   surgeCollected: boolean;
   surgeLabel: string;
   bossStaggered: boolean;
+  teamComboTriggered: TeamComboSpec | null;
+  rivalCrewDefeatedName: string;
 }
 
-type EnemyArchetype = 'hive_drone' | 'nano_sentinel' | 'ledger_warden' | 'phase_weaver' | 'colossus_boss';
+type EnemyArchetype =
+  | 'hive_drone'
+  | 'nano_sentinel'
+  | 'ledger_warden'
+  | 'phase_weaver'
+  | 'colossus_boss'
+  | 'rival_captain'
+  | 'rival_wing';
+
+interface RecentSquadHitRecord {
+  memberId: SquadMemberId;
+  name: string;
+  element: ElementStanceId;
+  colorHex: string;
+  pos: THREE.Vector3;
+  time: number;
+}
 
 interface CombatEnemy {
   id: number;
@@ -39,6 +88,15 @@ interface CombatEnemy {
   element: ElementStanceId;
   isBoss: boolean;
   isTrialEnemy: boolean;
+  // 3v3 Rival Crew membership metadata
+  rivalCrewId: string | null;
+  rivalName: string;
+  rivalRole: string;
+  rivalIsCaptain: boolean;
+  rivalSlotIndex: number; // 0 = captain, 1 = left wing, 2 = right wing
+  rivalBike: HoverBikeMesh | null;
+  rivalMounted: boolean;
+  rivalPatrolAngle: number;
   homePos: THREE.Vector3;
   pos: THREE.Vector3;
   vel: THREE.Vector3;
@@ -58,6 +116,28 @@ interface CombatEnemy {
   phaseTimer: number;
   dead: boolean;
   respawnTimer: number;
+  // TeamComboPulse simultaneous-hit sync window
+  lastPlayerHitTime: number;
+  lastPlayerHitElement: ElementStanceId;
+  lastPlayerHitPos: THREE.Vector3;
+  recentSquadHits: RecentSquadHitRecord[];
+  teamComboCooldown: number;
+  // Enemy Parkour (Rail Grinding & Wall-Riding for agile constructs & unmounted rivals!)
+  canParkour: boolean;
+  grindingRailIdx: number;
+  grindDist: number;
+  grindDir: number;
+  grindSpeed: number;
+  grindTimer: number;
+  railRegrabCooldown: number;
+  wallRiding: boolean;
+  wallRideTimer: number;
+  wallMoveSign: number;
+  wallColor: string;
+  wallNormal: THREE.Vector3;
+  wallTangent: THREE.Vector3;
+  wallRegrabCooldown: number;
+  parkourSparkTimer: number;
   root: THREE.Group;
   bodyMat: THREE.MeshStandardMaterial;
   coreMat: THREE.MeshStandardMaterial;
@@ -66,6 +146,178 @@ interface CombatEnemy {
   hpBarFill: THREE.Mesh;
   hpBarGroup: THREE.Group;
 }
+
+interface RivalCrewSpec {
+  id: string;
+  name: string;
+  subtitle: string;
+  kind: RivalCrewKind;
+  tier: RivalCrewTier;
+  tierLabel: string;
+  accentHex: string;
+  centerX: number;
+  centerZ: number;
+  patrolRadius: number;
+  members: [
+    { name: string; role: string; element: ElementStanceId },
+    { name: string; role: string; element: ElementStanceId },
+    { name: string; role: string; element: ElementStanceId },
+  ];
+}
+
+interface RivalCrewState {
+  spec: RivalCrewSpec;
+  center: THREE.Vector3;
+  engaged: boolean;
+  defeated: boolean;
+  disengageGrace: number;
+  patrolPhase: number;
+  linkAttackCooldown: number;
+  linkAttackTimer: number;
+  linkAttackActive: boolean;
+  members: CombatEnemy[];
+}
+
+const RIVAL_CREW_CATALOG: RivalCrewSpec[] = [
+  // 4 PATROLLING HIGHWAY RIVAL BIKER GANGS (Inter-kingdom transit corridors)
+  {
+    id: 'cinder_exhaust',
+    name: 'Cinder Exhaust Crew',
+    subtitle: 'Fire–Earth Transit Biker Gang',
+    kind: 'biker_gang',
+    tier: 1,
+    tierLabel: 'TIER I',
+    accentHex: '#ff6b35',
+    centerX: 485,
+    centerZ: 40,
+    patrolRadius: 42,
+    members: [
+      { name: 'Kaelen Vane', role: 'Gang Captain · Flame Bike', element: 'fire_ai' },
+      { name: 'Sora Spark', role: 'Outrider · Plasma Tail', element: 'fire_ai' },
+      { name: 'Briggs Slate', role: 'Bruiser · Chain Ram', element: 'earth_chain' },
+    ],
+  },
+  {
+    id: 'tide_runners',
+    name: 'Tide-Runner Drift Pack',
+    subtitle: 'Water–Air Causeway Biker Gang',
+    kind: 'biker_gang',
+    tier: 2,
+    tierLabel: 'TIER II',
+    accentHex: '#2dd4e8',
+    centerX: -510,
+    centerZ: -35,
+    patrolRadius: 46,
+    members: [
+      { name: 'Maren Drift', role: 'Pack Leader · Hydro Bike', element: 'water_nano' },
+      { name: 'Kiyo Mist', role: 'Flanker · Nano Wake', element: 'water_nano' },
+      { name: 'Jett Slip', role: 'Interceptor · Wind Draft', element: 'air_quantum' },
+    ],
+  },
+  {
+    id: 'vault_breakers',
+    name: 'Vault-Breaker Outriders',
+    subtitle: 'Earth–Water Highway Biker Gang',
+    kind: 'biker_gang',
+    tier: 3,
+    tierLabel: 'TIER III',
+    accentHex: '#78c86e',
+    centerX: 30,
+    centerZ: -520,
+    patrolRadius: 48,
+    members: [
+      { name: 'Garrick Chain', role: 'Road Boss · Ledger Bike', element: 'earth_chain' },
+      { name: 'Pia Shard', role: 'Vanguard · Stone Drift', element: 'earth_chain' },
+      { name: 'Ruko Flare', role: 'Gunner · Thermal Bolt', element: 'fire_ai' },
+    ],
+  },
+  {
+    id: 'apex_quantum',
+    name: 'Apex Quantum Syndicate',
+    subtitle: 'Central Spire Expressway Biker Gang',
+    kind: 'biker_gang',
+    tier: 4,
+    tierLabel: 'TIER IV',
+    accentHex: '#a78bfa',
+    centerX: 25,
+    centerZ: 515,
+    patrolRadius: 50,
+    members: [
+      { name: 'Zephira Null', role: 'Syndicate Ace · Phase Bike', element: 'air_quantum' },
+      { name: 'Vance Phase', role: 'Lancer · Entangled Drift', element: 'air_quantum' },
+      { name: 'Kora Blaze', role: 'Enforcer · AI Overburn', element: 'fire_ai' },
+    ],
+  },
+  // 4 URBAN 3-PERSON RIVAL TOURNAMENT SQUADS (Scattered across all 4 cities)
+  {
+    id: 'forge_vanguard',
+    name: 'Forge-Spire Vanguard',
+    subtitle: 'Fire Nation · The Hive 3v3 Squad',
+    kind: 'urban_squad',
+    tier: 1,
+    tierLabel: 'TIER I',
+    accentHex: '#ff5a2c',
+    centerX: 1050,
+    centerZ: 1015,
+    patrolRadius: 16,
+    members: [
+      { name: 'Vexia Cinder', role: 'Squad Captain · Fire/AI', element: 'fire_ai' },
+      { name: 'Toren Ash', role: 'Striker · Ember Blade', element: 'fire_ai' },
+      { name: 'Nala Fuse', role: 'Support · Steam Mist', element: 'water_nano' },
+    ],
+  },
+  {
+    id: 'hydro_fold',
+    name: 'Hydro-Fold Trio',
+    subtitle: 'Water Nation · The Collective 3v3 Squad',
+    kind: 'urban_squad',
+    tier: 2,
+    tierLabel: 'TIER II',
+    accentHex: '#38bdf8',
+    centerX: -1065,
+    centerZ: 1020,
+    patrolRadius: 16,
+    members: [
+      { name: 'Orin Fold', role: 'Squad Captain · Water/Nano', element: 'water_nano' },
+      { name: 'Sera Chrome', role: 'Weaver · Origami Whip', element: 'water_nano' },
+      { name: 'Dax Reef', role: 'Anchor · Coral Guard', element: 'earth_chain' },
+    ],
+  },
+  {
+    id: 'ledger_triad',
+    name: 'Ledger-Guard Triad',
+    subtitle: 'Earth Nation · The Citadel 3v3 Squad',
+    kind: 'urban_squad',
+    tier: 3,
+    tierLabel: 'TIER III',
+    accentHex: '#e8b84b',
+    centerX: 1085,
+    centerZ: -1045,
+    patrolRadius: 16,
+    members: [
+      { name: 'Aurelia Stamp', role: 'Squad Captain · Earth/Chain', element: 'earth_chain' },
+      { name: 'Bram Pillar', role: 'Breaker · Stone Maul', element: 'earth_chain' },
+      { name: 'Lina Gale', role: 'Flanker · Wind Vault', element: 'air_quantum' },
+    ],
+  },
+  {
+    id: 'zephyr_circuit',
+    name: 'Zephyr Circuit Squad',
+    subtitle: 'Air Nation · Air Dominion 3v3 Squad',
+    kind: 'urban_squad',
+    tier: 4,
+    tierLabel: 'TIER IV',
+    accentHex: '#8e9cff',
+    centerX: -1080,
+    centerZ: -1055,
+    patrolRadius: 18,
+    members: [
+      { name: 'Caelum Spire', role: 'Squad Captain · Air/Quantum', element: 'air_quantum' },
+      { name: 'Iona Drift', role: 'Aero Duelist · Vacuum Arc', element: 'air_quantum' },
+      { name: 'Talis Prism', role: 'Tactician · Nano Mirror', element: 'water_nano' },
+    ],
+  },
+];
 
 interface BossSurgeNode {
   id: string;
@@ -82,6 +334,7 @@ interface BossSurgeNode {
 interface PooledProjectile {
   active: boolean;
   fromPlayer: boolean;
+  squadSource: SquadHitSource | null;
   element: ElementStanceId;
   pos: THREE.Vector3;
   vel: THREE.Vector3;
@@ -135,11 +388,13 @@ const _v1 = new THREE.Vector3();
 const _v2 = new THREE.Vector3();
 const _projVec = new THREE.Vector3();
 const _color = new THREE.Color();
+const _quatTmp = new THREE.Quaternion();
 
 export class BanqCombatSystem {
   public readonly group = new THREE.Group();
+  public readonly teamComboPulse: TeamComboPulse;
 
-  // Trial & Confined Boss Arena state
+  // Trial, Confined Boss Arena & 3v3 Rival Arena state
   public trialActive = false;
   public bossDuelActive = false;
   public waveIndex = 0;
@@ -148,6 +403,9 @@ export class BanqCombatSystem {
   public enemiesDefeated = 0;
   public waveBanner = '';
   public stageBanner = '';
+  public teamComboCallout: TeamComboCallout | null = null;
+  private teamComboCalloutTimer = 0;
+  private combatClock = 0;
   private waveBannerTimer = 0;
   private stageBannerTimer = 0;
   private betweenWaveTimer = 0;
@@ -165,6 +423,16 @@ export class BanqCombatSystem {
     colorHex: string;
     pos: THREE.Vector3;
   }> = [];
+
+  // Dynamic 3v3 Rival Biker Gang & Urban Squad Encounters
+  private readonly rivalCrews: RivalCrewState[] = [];
+  private activeRivalCrewId: string | null = null;
+  private readonly rivalArenaGroup = new THREE.Group();
+  private readonly rivalArenaMat: THREE.MeshBasicMaterial;
+  private readonly rivalSurgeNodes: BossSurgeNode[] = [];
+  private readonly rivalLinkPositions = new Float32Array(6);
+  private readonly rivalLinkLine: THREE.Line;
+  private readonly rivalLinkMat: THREE.LineBasicMaterial;
 
   // Enemies
   private readonly enemies: CombatEnemy[] = [];
@@ -196,6 +464,12 @@ export class BanqCombatSystem {
   // Temporary Earth/Blockchain Pillar meshes (5 pooled pillars for Zeferra's Ledger Pillar Slam)
   private readonly ledgerPillars: Array<{ mesh: THREE.Mesh; timer: number }> = [];
 
+  // Universal Enemy Lock-On 3D Reticle Ring
+  private readonly lockReticleGroup = new THREE.Group();
+  private readonly lockReticleOuter: THREE.Mesh;
+  private readonly lockReticleInner: THREE.Mesh;
+  private readonly lockReticleMat: THREE.MeshBasicMaterial;
+
   private readonly textures: ProceduralTextures;
   private readonly painterly: PainterlyUniforms;
   private readonly rand = mulberry32(4242);
@@ -205,6 +479,34 @@ export class BanqCombatSystem {
     this.painterly = painterly;
     this.group.name = 'BanqCombatSystem';
     this.colosseumBaseY = groundHeightAt(0, 0) + 0.22;
+
+    // 0. Dedicated TeamComboPulse 3D VFX Emitter
+    this.teamComboPulse = new TeamComboPulse(textures);
+    this.group.add(this.teamComboPulse.group);
+
+    // 0B. 3D Enemy Lock-On Reticle Ring (works in Open World & Boss/3v3 Arenas!)
+    this.lockReticleMat = new THREE.MeshBasicMaterial({
+      color: '#ffe08a',
+      transparent: true,
+      opacity: 0.92,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    this.lockReticleOuter = new THREE.Mesh(
+      new THREE.RingGeometry(1.75, 2.02, 6),
+      this.lockReticleMat,
+    );
+    this.lockReticleOuter.rotation.x = -Math.PI / 2;
+    this.lockReticleInner = new THREE.Mesh(
+      new THREE.TorusGeometry(1.35, 0.06, 6, 24),
+      this.lockReticleMat,
+    );
+    this.lockReticleInner.rotation.x = Math.PI / 2;
+    this.lockReticleInner.position.y = 1.65;
+    this.lockReticleGroup.add(this.lockReticleOuter, this.lockReticleInner);
+    this.lockReticleGroup.visible = false;
+    this.group.add(this.lockReticleGroup);
 
     // 1. Pooled Particle System (420 sparks/shards/flames)
     this.particleGeo = new THREE.BufferGeometry();
@@ -245,6 +547,7 @@ export class BanqCombatSystem {
       this.projectiles.push({
         active: false,
         fromPlayer: true,
+        squadSource: null,
         element: 'fire_ai',
         pos: new THREE.Vector3(),
         vel: new THREE.Vector3(),
@@ -467,8 +770,79 @@ export class BanqCombatSystem {
       });
     }
 
-    // 7. Spawn 8 Open-World Roaming Constructs around the 4 regional trick-rail hubs
+    // 6B. Dynamic Portable 3v3 Rival Squad Arena Ring + 2 Surge Nodes + Crimson Rival Link Tether
+    this.rivalArenaMat = new THREE.MeshBasicMaterial({
+      color: '#ff6b35',
+      transparent: true,
+      opacity: 0.26,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    const rivalBoundCyl = new THREE.Mesh(
+      new THREE.CylinderGeometry(44.5, 44.5, 4.0, 44, 1, true),
+      this.rivalArenaMat,
+    );
+    rivalBoundCyl.position.y = 2.0;
+    const rivalFloorRing = new THREE.Mesh(
+      new THREE.RingGeometry(43.5, 45.0, 48),
+      this.rivalArenaMat,
+    );
+    rivalFloorRing.rotation.x = -Math.PI / 2;
+    rivalFloorRing.position.y = 0.25;
+    this.rivalArenaGroup.add(rivalBoundCyl, rivalFloorRing);
+    this.rivalArenaGroup.visible = false;
+    this.group.add(this.rivalArenaGroup);
+
+    const rivalSurgeElems: ElementStanceId[] = ['fire_ai', 'water_nano'];
+    for (let i = 0; i < 2; i++) {
+      const el = rivalSurgeElems[i];
+      const cfg = ELEMENT_CONFIGS[el];
+      const nodeRoot = new THREE.Group();
+      const mat = new THREE.MeshStandardMaterial({
+        color: cfg.secondaryHex,
+        emissive: cfg.colorHex,
+        emissiveIntensity: 1.65,
+        roughness: 0.18,
+        metalness: 0.45,
+      });
+      const crystal = new THREE.Mesh(crystalGeo, mat);
+      crystal.position.y = 2.5;
+      const ring = new THREE.Mesh(ringGeoNode, mat);
+      ring.position.y = 0.25;
+      nodeRoot.add(crystal, ring);
+      nodeRoot.visible = false;
+      this.group.add(nodeRoot);
+      this.rivalSurgeNodes.push({
+        id: `rival-surge-${i}`,
+        element: el,
+        label: i === 0 ? 'SYNC SURGE NORTH' : 'SYNC SURGE SOUTH',
+        pos: new THREE.Vector3(),
+        cooldown: 0,
+        root: nodeRoot,
+        crystal,
+        ring,
+        mat,
+      });
+    }
+
+    const linkGeo = new THREE.BufferGeometry();
+    linkGeo.setAttribute('position', new THREE.BufferAttribute(this.rivalLinkPositions, 3));
+    this.rivalLinkMat = new THREE.LineBasicMaterial({
+      color: '#ff3b5c',
+      transparent: true,
+      opacity: 0.95,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    this.rivalLinkLine = new THREE.Line(linkGeo, this.rivalLinkMat);
+    this.rivalLinkLine.visible = false;
+    this.rivalLinkLine.frustumCulled = false;
+    this.group.add(this.rivalLinkLine);
+
+    // 7. Spawn 8 Open-World Roaming Constructs + 8 Scattered 3-Person Rival Biker Gangs & Urban Squads
     this.spawnOpenWorldRoamingEnemies();
+    this.spawnScatteredRivalCrews();
   }
 
   private spawnOpenWorldRoamingEnemies(): void {
@@ -485,6 +859,228 @@ export class BanqCombatSystem {
     for (const s of spots) {
       this.createEnemy(s.type, s.x, s.z, false);
     }
+  }
+
+  private spawnScatteredRivalCrews(): void {
+    for (const spec of RIVAL_CREW_CATALOG) {
+      const cy = Math.max(groundHeightAt(spec.centerX, spec.centerZ), WATER_LEVEL + 0.35);
+      const crewMembers: CombatEnemy[] = [];
+
+      for (let i = 0; i < 3; i++) {
+        const mSpec = spec.members[i];
+        const isCaptain = i === 0;
+        const angle = (i / 3) * Math.PI * 2;
+        const offsetR = spec.kind === 'biker_gang' ? 7.5 : 5.5;
+        const mx = spec.centerX + Math.cos(angle) * offsetR;
+        const mz = spec.centerZ + Math.sin(angle) * offsetR;
+
+        const enemy = this.createRivalMember(
+          spec,
+          mSpec,
+          isCaptain,
+          i,
+          mx,
+          mz,
+        );
+        crewMembers.push(enemy);
+      }
+
+      this.rivalCrews.push({
+        spec,
+        center: new THREE.Vector3(spec.centerX, cy, spec.centerZ),
+        engaged: false,
+        defeated: false,
+        disengageGrace: 0,
+        patrolPhase: this.rand() * Math.PI * 2,
+        linkAttackCooldown: 7.5,
+        linkAttackTimer: 0,
+        linkAttackActive: false,
+        members: crewMembers,
+      });
+    }
+  }
+
+  private createRivalMember(
+    crew: RivalCrewSpec,
+    member: { name: string; role: string; element: ElementStanceId },
+    isCaptain: boolean,
+    slotIndex: number,
+    x: number,
+    z: number,
+  ): CombatEnemy {
+    const cfg = ELEMENT_CONFIGS[member.element];
+    const root = new THREE.Group();
+    const y = Math.max(groundHeightAt(x, z), WATER_LEVEL + 0.25) + 0.22;
+    root.position.set(x, y, z);
+
+    const bodyMat = applyPainterlyUplift(
+      new THREE.MeshStandardMaterial({
+        color: isCaptain ? '#1d2433' : '#252e3f',
+        emissive: '#000000',
+        emissiveIntensity: 0,
+        roughness: 0.38,
+        metalness: 0.56,
+      }),
+      this.painterly,
+    );
+
+    const coreMat = new THREE.MeshStandardMaterial({
+      color: cfg.secondaryHex,
+      emissive: crew.accentHex,
+      emissiveIntensity: isCaptain ? 1.8 : 1.35,
+      roughness: 0.18,
+      metalness: 0.42,
+    });
+
+    // Sculpted rival fighter silhouette (Captain slightly taller with glowing shoulder pauldrons & crest!)
+    const hScale = isCaptain ? 1.15 : 1.0;
+    const legs = new THREE.Mesh(new THREE.BoxGeometry(0.68, 0.92, 0.46), bodyMat);
+    legs.position.y = 0.54 * hScale;
+    const torso = new THREE.Mesh(new THREE.CylinderGeometry(0.42 * hScale, 0.32 * hScale, 0.96 * hScale, 8), bodyMat);
+    torso.position.y = 1.44 * hScale;
+    const chestEmblem = new THREE.Mesh(new THREE.OctahedronGeometry(0.24 * hScale, 0), coreMat);
+    chestEmblem.position.set(0, 1.5 * hScale, -0.34 * hScale);
+    const head = new THREE.Mesh(new THREE.SphereGeometry(0.28 * hScale, 10, 8), bodyMat);
+    head.position.y = 2.16 * hScale;
+    const visor = new THREE.Mesh(new THREE.BoxGeometry(0.46 * hScale, 0.14 * hScale, 0.28 * hScale), coreMat);
+    visor.position.set(0, 2.18 * hScale, -0.18 * hScale);
+    root.add(legs, torso, chestEmblem, head, visor);
+
+    if (isCaptain) {
+      const pauldronL = new THREE.Mesh(new THREE.BoxGeometry(0.36, 0.28, 0.48), coreMat);
+      pauldronL.position.set(-0.56, 1.88, 0);
+      const pauldronR = pauldronL.clone();
+      pauldronR.position.x = 0.56;
+      const halo = new THREE.Mesh(new THREE.TorusGeometry(0.54, 0.055, 6, 18), coreMat);
+      halo.rotation.x = Math.PI / 2;
+      halo.position.y = 2.68;
+      root.add(pauldronL, pauldronR, halo);
+    } else {
+      const scarf = new THREE.Mesh(new THREE.BoxGeometry(0.54, 0.16, 0.52), coreMat);
+      scarf.position.y = 1.9;
+      root.add(scarf);
+    }
+
+    // Telegraph ring
+    const telegraphMat = new THREE.MeshBasicMaterial({
+      color: '#ef4444',
+      transparent: true,
+      opacity: 0,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    const telegraphMesh = new THREE.Mesh(
+      new THREE.RingGeometry(0.45, isCaptain ? 1.6 : 1.15, 24),
+      telegraphMat,
+    );
+    telegraphMesh.rotation.x = -Math.PI / 2;
+    telegraphMesh.position.y = 0.14;
+    telegraphMesh.visible = false;
+    root.add(telegraphMesh);
+
+    // World-space HP bar above rival (visible in open world; hidden during 3v3 HUD mode)
+    const hpBarGroup = new THREE.Group();
+    hpBarGroup.position.y = isCaptain ? 3.55 : 3.05;
+    const hpBg = new THREE.Mesh(
+      new THREE.PlaneGeometry(2.3, 0.22),
+      new THREE.MeshBasicMaterial({ color: '#0e1117', side: THREE.DoubleSide }),
+    );
+    const hpBarFill = new THREE.Mesh(
+      new THREE.PlaneGeometry(2.16, 0.14),
+      new THREE.MeshBasicMaterial({ color: crew.accentHex, side: THREE.DoubleSide }),
+    );
+    hpBarFill.position.z = 0.02;
+    hpBarGroup.add(hpBg, hpBarFill);
+    root.add(hpBarGroup);
+    root.add(createContactShadow(isCaptain ? 1.7 : 1.35, this.textures.contactShadow, 0.45));
+    this.group.add(root);
+
+    // Optional Dark-Chrome Neon Hover Bike for Rival Biker Gangs!
+    let rivalBike: HoverBikeMesh | null = null;
+    if (crew.kind === 'biker_gang') {
+      rivalBike = new HoverBikeMesh(this.textures, this.painterly, {
+        hullHex: isCaptain ? '#171c29' : '#202838',
+        chassisHex: '#0f131d',
+        trimHex: crew.accentHex,
+        accentHex: crew.accentHex,
+        includeLight: false,
+        castShadows: false,
+        scale: isCaptain ? 1.05 : 0.94,
+      });
+      rivalBike.root.position.set(x, y + 0.85, z);
+      this.group.add(rivalBike.root);
+    }
+
+    // Tier-scaled HP & Stagger (Tier I -> Tier IV difficulty progression)
+    const tierHpMult = 1 + (crew.tier - 1) * 0.34;
+    const maxHp = Math.round((isCaptain ? 195 : 130) * tierHpMult);
+    const maxStagger = isCaptain ? 85 : 55;
+
+    const enemy: CombatEnemy = {
+      id: this.nextEnemyId++,
+      archetype: isCaptain ? 'rival_captain' : 'rival_wing',
+      element: member.element,
+      isBoss: false,
+      isTrialEnemy: false,
+      rivalCrewId: crew.id,
+      rivalName: member.name,
+      rivalRole: member.role,
+      rivalIsCaptain: isCaptain,
+      rivalSlotIndex: slotIndex,
+      rivalBike,
+      rivalMounted: crew.kind === 'biker_gang',
+      rivalPatrolAngle: (slotIndex / 3) * Math.PI * 2,
+      homePos: new THREE.Vector3(x, y, z),
+      pos: new THREE.Vector3(x, y, z),
+      vel: new THREE.Vector3(),
+      yaw: 0,
+      hp: maxHp,
+      maxHp,
+      stagger: 0,
+      maxStagger,
+      radius: isCaptain ? 1.85 : 1.5,
+      attackCooldown: 1.6 + slotIndex * 0.55,
+      windupTimer: 0,
+      windupDuration: isCaptain ? 0.92 : 0.78,
+      windupType: isCaptain ? 'ring_wave' : slotIndex === 1 ? 'dash' : 'bolt',
+      hitFlashTimer: 0,
+      slowTimer: 0,
+      staggerTimer: 0,
+      phaseTimer: 0,
+      dead: false,
+      respawnTimer: 0,
+      lastPlayerHitTime: -99,
+      lastPlayerHitElement: 'fire_ai',
+      lastPlayerHitPos: new THREE.Vector3(),
+      recentSquadHits: [],
+      teamComboCooldown: 0,
+      canParkour: true,
+      grindingRailIdx: -1,
+      grindDist: 0,
+      grindDir: 1,
+      grindSpeed: 22,
+      grindTimer: 0,
+      railRegrabCooldown: 0,
+      wallRiding: false,
+      wallRideTimer: 0,
+      wallMoveSign: 1,
+      wallColor: ELEMENT_CONFIGS[member.element].colorHex,
+      wallNormal: new THREE.Vector3(0, 0, 1),
+      wallTangent: new THREE.Vector3(1, 0, 0),
+      wallRegrabCooldown: 0,
+      parkourSparkTimer: 0,
+      root,
+      bodyMat,
+      coreMat,
+      telegraphMesh,
+      telegraphMat,
+      hpBarFill,
+      hpBarGroup,
+    };
+
+    this.enemies.push(enemy);
+    return enemy;
   }
 
   private createEnemy(
@@ -648,6 +1244,14 @@ export class BanqCombatSystem {
       element,
       isBoss,
       isTrialEnemy,
+      rivalCrewId: null,
+      rivalName: '',
+      rivalRole: '',
+      rivalIsCaptain: false,
+      rivalSlotIndex: 0,
+      rivalBike: null,
+      rivalMounted: false,
+      rivalPatrolAngle: 0,
       homePos: new THREE.Vector3(x, y, z),
       pos: new THREE.Vector3(x, y, z),
       vel: new THREE.Vector3(),
@@ -674,6 +1278,26 @@ export class BanqCombatSystem {
       phaseTimer: 0,
       dead: false,
       respawnTimer: 0,
+      lastPlayerHitTime: -99,
+      lastPlayerHitElement: 'fire_ai',
+      lastPlayerHitPos: new THREE.Vector3(),
+      recentSquadHits: [],
+      teamComboCooldown: 0,
+      canParkour: archetype === 'nano_sentinel' || archetype === 'phase_weaver',
+      grindingRailIdx: -1,
+      grindDist: 0,
+      grindDir: 1,
+      grindSpeed: 21,
+      grindTimer: 0,
+      railRegrabCooldown: 0,
+      wallRiding: false,
+      wallRideTimer: 0,
+      wallMoveSign: 1,
+      wallColor: cfg.colorHex,
+      wallNormal: new THREE.Vector3(0, 0, 1),
+      wallTangent: new THREE.Vector3(1, 0, 0),
+      wallRegrabCooldown: 0,
+      parkourSparkTimer: 0,
       root,
       bodyMat,
       coreMat,
@@ -829,6 +1453,7 @@ export class BanqCombatSystem {
 
   private spawnProjectile(opts: {
     fromPlayer: boolean;
+    squadSource?: SquadHitSource | null;
     element: ElementStanceId;
     pos: THREE.Vector3;
     vel: THREE.Vector3;
@@ -846,6 +1471,9 @@ export class BanqCombatSystem {
     if (!slot) slot = this.projectiles[0];
     slot.active = true;
     slot.fromPlayer = opts.fromPlayer;
+    slot.squadSource = opts.squadSource
+      ? { ...opts.squadSource, pos: opts.squadSource.pos.clone() }
+      : null;
     slot.element = opts.element;
     slot.pos.copy(opts.pos);
     slot.vel.copy(opts.vel);
@@ -925,11 +1553,312 @@ export class BanqCombatSystem {
     return this.enemies.some((e) => e.isBoss && !e.dead);
   }
 
+  public isRivalEncounterActive(): boolean {
+    if (!this.activeRivalCrewId) return false;
+    const crew = this.rivalCrews.find((c) => c.spec.id === this.activeRivalCrewId);
+    return Boolean(crew && crew.engaged && !crew.defeated && crew.members.some((m) => !m.dead));
+  }
+
+  public isAnyArenaEncounterActive(): boolean {
+    return this.isBossEncounterActive() || this.isRivalEncounterActive();
+  }
+
+  public getActiveArenaBounds(): {
+    active: boolean;
+    centerX: number;
+    centerZ: number;
+    radius: number;
+    allowsBike: boolean;
+  } {
+    if (this.isBossEncounterActive()) {
+      return { active: true, centerX: 0, centerZ: 0, radius: 50.2, allowsBike: false };
+    }
+    if (this.activeRivalCrewId) {
+      const crew = this.rivalCrews.find((c) => c.spec.id === this.activeRivalCrewId);
+      if (crew && crew.engaged && !crew.defeated) {
+        return {
+          active: true,
+          centerX: crew.center.x,
+          centerZ: crew.center.z,
+          radius: 44.0,
+          allowsBike: crew.spec.kind === 'biker_gang',
+        };
+      }
+    }
+    return { active: false, centerX: 0, centerZ: 0, radius: 0, allowsBike: false };
+  }
+
+  public engageRivalCrew(crewId: string): boolean {
+    const crew = this.rivalCrews.find((c) => c.spec.id === crewId);
+    if (!crew || crew.defeated) return false;
+    if (this.activeRivalCrewId === crewId && crew.engaged) return true;
+
+    // Cleanly release any previous rival encounter
+    if (this.activeRivalCrewId && this.activeRivalCrewId !== crewId) {
+      this.leaveRivalEncounter();
+    }
+
+    crew.engaged = true;
+    crew.disengageGrace = 0;
+    crew.linkAttackCooldown = 8.0;
+    crew.linkAttackTimer = 0;
+    crew.linkAttackActive = false;
+    this.activeRivalCrewId = crewId;
+
+    // Position portable 3v3 Arena Ring + 2 Surge Nodes around the crew's turf
+    const baseY = Math.max(groundHeightAt(crew.center.x, crew.center.z), WATER_LEVEL + 0.25);
+    crew.center.y = baseY;
+    this.rivalArenaGroup.position.set(crew.center.x, baseY, crew.center.z);
+    this.rivalArenaMat.color.set(crew.spec.accentHex);
+    this.rivalArenaGroup.visible = true;
+
+    for (let i = 0; i < this.rivalSurgeNodes.length; i++) {
+      const node = this.rivalSurgeNodes[i];
+      const sign = i === 0 ? -1 : 1;
+      const nx = crew.center.x + sign * 21.5;
+      const nz = crew.center.z + sign * 12.0;
+      const ny = Math.max(groundHeightAt(nx, nz), WATER_LEVEL + 0.25) + 0.25;
+      node.pos.set(nx, ny + 2.4, nz);
+      node.root.position.set(nx, ny, nz);
+      node.cooldown = 0;
+      node.root.visible = true;
+    }
+
+    this.spawnShockRing(crew.center.x, baseY + 0.5, crew.center.z, crew.spec.accentHex, 2.0, 26.0, 0.72);
+    this.waveBanner = `3v3 SHOWDOWN · ${crew.spec.name.toUpperCase()} (${crew.spec.tierLabel})`;
+    this.waveBannerTimer = 3.0;
+    this.stageBanner =
+      crew.spec.kind === 'biker_gang'
+        ? 'RIVAL BIKER GANG PULL-UP · FIGHT ON BIKES OR DISMOUNT · PRESS G AT 100% SYNC'
+        : '3v3 SQUAD ARENA SEALED · SYNC HITS FOR TEAM COMBO PULSE · PRESS G FINISHER';
+    this.stageBannerTimer = 4.2;
+    return true;
+  }
+
+  public leaveRivalEncounter(): void {
+    if (!this.activeRivalCrewId) return;
+    const crew = this.rivalCrews.find((c) => c.spec.id === this.activeRivalCrewId);
+    if (crew) {
+      crew.engaged = false;
+      crew.linkAttackActive = false;
+      crew.linkAttackTimer = 0;
+      if (!crew.defeated) {
+        crew.disengageGrace = 6.0;
+        for (const m of crew.members) {
+          m.dead = false;
+          m.hp = m.maxHp;
+          m.stagger = 0;
+          m.staggerTimer = 0;
+          m.windupTimer = 0;
+          m.telegraphMesh.visible = false;
+          m.root.visible = true;
+          if (m.rivalBike) {
+            m.rivalBike.root.visible = true;
+            m.rivalMounted = crew.spec.kind === 'biker_gang';
+          }
+        }
+      }
+    }
+    this.activeRivalCrewId = null;
+    this.rivalArenaGroup.visible = false;
+    this.rivalLinkLine.visible = false;
+    for (const node of this.rivalSurgeNodes) {
+      node.root.visible = false;
+    }
+  }
+
+  public getRivalCrewSpawn(crewId: string): { x: number; z: number; yaw: number } | null {
+    const crew = this.rivalCrews.find((c) => c.spec.id === crewId);
+    if (!crew) return null;
+    return {
+      x: crew.spec.centerX,
+      z: crew.spec.centerZ + 29,
+      yaw: 0,
+    };
+  }
+
+  public getRivalCrewStats(): { defeated: number; total: number } {
+    let defeated = 0;
+    for (const c of this.rivalCrews) {
+      if (c.defeated) defeated += 1;
+    }
+    return { defeated, total: this.rivalCrews.length };
+  }
+
+  public getRivalMinimapMarkers(): RivalCrewMinimapMarker[] {
+    return this.rivalCrews.map((c) => {
+      const captain = c.members.find((m) => !m.dead) ?? c.members[0];
+      return {
+        id: c.spec.id,
+        name: c.spec.name,
+        kind: c.spec.kind,
+        tier: c.spec.tier,
+        x: c.defeated ? c.spec.centerX : captain.pos.x,
+        z: c.defeated ? c.spec.centerZ : captain.pos.z,
+        accentHex: c.spec.accentHex,
+        defeated: c.defeated,
+        active: this.activeRivalCrewId === c.spec.id,
+      };
+    });
+  }
+
+  public getNearbyRivalPrompt(playerPos: THREE.Vector3): NearbyRivalPrompt | null {
+    if (this.isAnyArenaEncounterActive()) return null;
+    let best: NearbyRivalPrompt | null = null;
+    let bestDist = 52;
+    for (const c of this.rivalCrews) {
+      if (c.defeated || c.engaged) continue;
+      const d = Math.hypot(c.center.x - playerPos.x, c.center.z - playerPos.z);
+      if (d < bestDist) {
+        bestDist = d;
+        best = {
+          crewId: c.spec.id,
+          crewName: c.spec.name,
+          kind: c.spec.kind,
+          tier: c.spec.tier,
+          accentHex: c.spec.accentHex,
+          distanceM: Math.round(d),
+        };
+      }
+    }
+    return best;
+  }
+
+  public getRivalTrackerEntries(
+    playerPos: THREE.Vector3,
+    playerYaw: number,
+  ): RivalTrackerEntry[] {
+    const dirs = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'];
+    const entries: RivalTrackerEntry[] = this.rivalCrews.map((c) => {
+      const lead =
+        c.members.find((m) => m.rivalIsCaptain && !m.dead) ??
+        c.members.find((m) => !m.dead);
+      const tx = c.defeated || !lead ? c.spec.centerX : lead.pos.x;
+      const tz = c.defeated || !lead ? c.spec.centerZ : lead.pos.z;
+      const dx = tx - playerPos.x;
+      const dz = tz - playerPos.z;
+      const dist = Math.hypot(dx, dz);
+
+      const angleTo = Math.atan2(-dx, -dz);
+      const relRad = Math.atan2(
+        Math.sin(angleTo - playerYaw),
+        Math.cos(angleTo - playerYaw),
+      );
+      const bearingDeg = Math.round((-relRad * 180) / Math.PI);
+
+      const compassDeg = ((Math.atan2(dx, -dz) * 180) / Math.PI + 360) % 360;
+      const cardinalDir = dirs[Math.round(compassDeg / 45) % 8];
+
+      let aliveCount = 0;
+      let mountedOnBikes = false;
+      for (const m of c.members) {
+        if (!m.dead) {
+          aliveCount += 1;
+          if (m.rivalMounted) mountedOnBikes = true;
+        }
+      }
+
+      return {
+        crewId: c.spec.id,
+        crewName: c.spec.name,
+        subtitle: c.spec.subtitle,
+        kind: c.spec.kind,
+        tier: c.spec.tier,
+        tierLabel: c.spec.tierLabel,
+        accentHex: c.spec.accentHex,
+        squadSize: c.members.length,
+        aliveCount,
+        distanceM: Math.round(dist),
+        bearingDeg,
+        cardinalDir,
+        patrolling: !c.defeated && !c.engaged,
+        mountedOnBikes,
+        engaged: c.engaged,
+        defeated: c.defeated,
+        inPullUpRange: !c.defeated && dist <= 68,
+      };
+    });
+
+    entries.sort((a, b) => {
+      if (a.defeated !== b.defeated) return a.defeated ? 1 : -1;
+      return a.distanceM - b.distanceM;
+    });
+    return entries;
+  }
+
+  public getRivalEncounterHud(
+    playerPos: THREE.Vector3,
+    cameraYaw: number,
+  ): RivalEncounterHudInfo | null {
+    if (!this.activeRivalCrewId) return null;
+    const crew = this.rivalCrews.find((c) => c.spec.id === this.activeRivalCrewId);
+    if (!crew || !crew.engaged || crew.defeated) return null;
+
+    const focus = crew.members.find((m) => m.rivalIsCaptain && !m.dead) ?? crew.members.find((m) => !m.dead);
+    if (!focus) return null;
+
+    const dx = focus.pos.x - playerPos.x;
+    const dz = focus.pos.z - playerPos.z;
+    const dist = Math.hypot(dx, dz);
+    const angleTo = Math.atan2(-dx, -dz);
+    const relRad = Math.atan2(Math.sin(angleTo - cameraYaw), Math.cos(angleTo - cameraYaw));
+    const bearingDeg = Math.round((-relRad * 180) / Math.PI);
+    const rangeBand: 'melee' | 'mid' | 'rail' = dist < 11 ? 'melee' : dist < 27 ? 'mid' : 'rail';
+
+    const members: RivalMemberHudInfo[] = crew.members.map((m) => ({
+      id: m.id,
+      name: m.rivalName,
+      role: m.rivalRole,
+      element: m.element,
+      colorHex: ELEMENT_CONFIGS[m.element].colorHex,
+      hp: Math.max(0, Math.ceil(m.hp)),
+      maxHp: m.maxHp,
+      stagger: Math.round(m.stagger),
+      maxStagger: m.maxStagger,
+      staggered: m.staggerTimer > 0,
+      dead: m.dead,
+      isCaptain: m.rivalIsCaptain,
+      mounted: m.rivalMounted,
+      telegraphing: m.windupTimer > 0,
+    }));
+
+    return {
+      crewId: crew.spec.id,
+      crewName: crew.spec.name,
+      subtitle: crew.spec.subtitle,
+      kind: crew.spec.kind,
+      tier: crew.spec.tier,
+      tierLabel: crew.spec.tierLabel,
+      accentHex: crew.spec.accentHex,
+      members,
+      linkAttackTelegraph: crew.linkAttackActive,
+      linkAttackLabel: crew.linkAttackActive
+        ? 'RIVAL LINK ATTACK INCOMING · PARRY (X), BREAK (B), OR TEAM FINISHER (G)!'
+        : '',
+      distanceM: Math.round(dist),
+      bearingDeg,
+      rangeBand,
+      bikeFightAllowed: crew.spec.kind === 'biker_gang',
+    };
+  }
+
   public getActiveBossPosition(out: THREE.Vector3): boolean {
     const boss = this.enemies.find((e) => e.isBoss && !e.dead);
-    if (!boss) return false;
-    out.copy(boss.pos);
-    return true;
+    if (boss) {
+      out.copy(boss.pos);
+      return true;
+    }
+    if (this.activeRivalCrewId) {
+      const crew = this.rivalCrews.find((c) => c.spec.id === this.activeRivalCrewId);
+      const target =
+        crew?.members.find((m) => m.rivalIsCaptain && !m.dead) ??
+        crew?.members.find((m) => !m.dead);
+      if (target) {
+        out.copy(target.pos);
+        return true;
+      }
+    }
+    return false;
   }
 
   private clearTrialEnemies(): void {
@@ -1019,7 +1948,9 @@ export class BanqCombatSystem {
     playerPos: THREE.Vector3,
     camera: THREE.PerspectiveCamera,
   ): BossStageMarker[] {
-    if (!this.isBossEncounterActive()) return [];
+    const bossActive = this.isBossEncounterActive();
+    const rivalActive = this.isRivalEncounterActive();
+    if (!bossActive && !rivalActive) return [];
     const results: BossStageMarker[] = [];
 
     const projectPoint = (
@@ -1051,6 +1982,24 @@ export class BanqCombatSystem {
         active,
       });
     };
+
+    if (rivalActive) {
+      for (const node of this.rivalSurgeNodes) {
+        const cfg = ELEMENT_CONFIGS[node.element];
+        const ready = node.cooldown <= 0;
+        projectPoint(
+          node.id,
+          'surge',
+          node.label,
+          ready ? 'SKATE THROUGH · +22% SYNC & RESET' : `RECHARGING ${Math.ceil(node.cooldown)}s`,
+          cfg.colorHex,
+          node.pos,
+          ready,
+          node.element,
+        );
+      }
+      return results;
+    }
 
     // 1. All 4 Elemental Surge Nodes
     for (const node of this.surgeNodes) {
@@ -1184,7 +2133,19 @@ export class BanqCombatSystem {
         if (dot < 0.05) continue;
       }
 
-      this.damageEnemy(enemy, finalDmg, dx, dz, isAirborne ? 18 : 11, stance, ev, 10, comboTier, multBoost);
+      this.damageEnemy(
+        enemy,
+        finalDmg,
+        dx,
+        dz,
+        isAirborne ? 18 : 11,
+        stance,
+        ev,
+        10,
+        comboTier,
+        multBoost,
+        { kind: 'player', pos: playerPos },
+      );
     }
 
     if (ev.sfxHits > 0) {
@@ -1194,6 +2155,182 @@ export class BanqCombatSystem {
     }
 
     return ev;
+  }
+
+  /**
+   * Player Hover-Bike Twin Ion Bolt Salvo (LMB / J while flying Hover Bike).
+   * Capable of synchronizing mid-air TeamComboPulse detonations with wingmate Hover Bikes!
+   */
+  public performHoverBikeFire(
+    bikePos: THREE.Vector3,
+    bikeYaw: number,
+    stance: ElementStanceId,
+    comboMultiplier: number,
+    explicitDamageMult?: number,
+    explicitTier?: TrickTier,
+  ): CombatEvents {
+    const ev = this.blankEvents();
+    const cfg = ELEMENT_CONFIGS[stance];
+    const comboTier = explicitTier ?? getTrickTier(comboMultiplier);
+    const dmgScale = explicitDamageMult ?? comboDamageMultiplier(comboMultiplier);
+    const fwdX = -Math.sin(bikeYaw);
+    const fwdZ = -Math.cos(bikeYaw);
+    const rightX = Math.cos(bikeYaw);
+    const rightZ = -Math.sin(bikeYaw);
+
+    for (const side of [-0.62, 0.62]) {
+      const origin = new THREE.Vector3(
+        bikePos.x + fwdX * 2.2 + rightX * side,
+        bikePos.y + 1.0,
+        bikePos.z + fwdZ * 2.2 + rightZ * side,
+      );
+      this.spawnProjectile({
+        fromPlayer: true,
+        squadSource: null,
+        element: stance,
+        pos: origin,
+        vel: new THREE.Vector3(fwdX * 68, -1.2, fwdZ * 68),
+        damage: Math.round(18 * dmgScale),
+        comboTier,
+        damageMult: dmgScale,
+        radius: 1.85,
+        colorHex: comboTier >= 4 ? '#ffe08a' : cfg.colorHex,
+        homing: true,
+        maxAge: 1.8,
+      });
+    }
+    this.emitSparks(bikePos.x + fwdX * 2.4, bikePos.y + 1.0, bikePos.z + fwdZ * 2.4, 14, cfg.colorHex, 14, 2);
+    ev.cameraShake = 0.22;
+    return ev;
+  }
+
+  /**
+   * Manual Squad Team Finisher (G Key / HUD Button at 100% Squad Sync Charge):
+   * Commands BOTH canon squadmates to converge with the protagonist onto the primary target,
+   * detonating a guaranteed 3-person Tri-Convergence TeamComboPulse!
+   */
+  public performManualTeamFinisher(
+    playerPos: THREE.Vector3,
+    playerName: string,
+    playerElement: ElementStanceId,
+    squadAttackers: Array<{ name: string; colorHex: string; pos: THREE.Vector3 }>,
+    comboMultiplier: number,
+    explicitDamageMult?: number,
+    explicitTier?: TrickTier,
+  ): { triggered: boolean; targetPos: THREE.Vector3 | null; events: CombatEvents } {
+    const ev = this.blankEvents();
+    const comboTier = explicitTier ?? getTrickTier(comboMultiplier);
+    const dmgScale = explicitDamageMult ?? comboDamageMultiplier(comboMultiplier);
+
+    // Priority target: Active Boss > Active Rival Captain > Active Rival Wing > Nearest Enemy within 62m
+    let primary: CombatEnemy | null =
+      this.enemies.find((e) => e.isBoss && !e.dead) ?? null;
+    if (!primary && this.activeRivalCrewId) {
+      const crew = this.rivalCrews.find((c) => c.spec.id === this.activeRivalCrewId);
+      primary =
+        crew?.members.find((m) => m.rivalIsCaptain && !m.dead) ??
+        crew?.members.find((m) => !m.dead) ??
+        null;
+    }
+    if (!primary) {
+      let bestD = 62;
+      for (const e of this.enemies) {
+        if (e.dead) continue;
+        const d = Math.hypot(e.pos.x - playerPos.x, e.pos.z - playerPos.z);
+        if (d < bestD) {
+          bestD = d;
+          primary = e;
+        }
+      }
+    }
+    if (!primary) {
+      return { triggered: false, targetPos: null, events: ev };
+    }
+
+    const combo = TEAM_COMBO_SPECS.tri_convergence;
+    const baseFinisherDmg = Math.round(72 * combo.multiplier * Math.max(1, dmgScale * 0.72));
+    const playerCfg = ELEMENT_CONFIGS[playerElement];
+
+    const attackerSources = [
+      { pos: playerPos.clone(), colorHex: playerCfg.colorHex },
+      ...squadAttackers.map((s) => ({ pos: s.pos.clone(), colorHex: s.colorHex })),
+    ];
+
+    this.teamComboPulse.triggerPulse({
+      targetPos: primary.pos,
+      attackerSources,
+      combo,
+      bonusDamage: baseFinisherDmg,
+    });
+
+    // Interrupt Rival Link Attack if active for bonus Sync refund!
+    let interruptedLink = false;
+    if (this.activeRivalCrewId) {
+      const crew = this.rivalCrews.find((c) => c.spec.id === this.activeRivalCrewId);
+      if (crew && crew.linkAttackActive) {
+        crew.linkAttackActive = false;
+        crew.linkAttackTimer = 0;
+        crew.linkAttackCooldown = 11.0;
+        this.rivalLinkLine.visible = false;
+        interruptedLink = true;
+        ev.squadSyncDelta += 35;
+      }
+    }
+
+    // Deal Tri-Convergence prism damage to primary target + AoE shockwave splash to nearby hostiles!
+    for (const e of this.enemies) {
+      if (e.dead) continue;
+      const dx = e.pos.x - primary.pos.x;
+      const dz = e.pos.z - primary.pos.z;
+      const d = Math.hypot(dx, dz);
+      if (e.id === primary.id || d < 16.5 + e.radius) {
+        const isMain = e.id === primary.id;
+        e.staggerTimer = Math.max(e.staggerTimer, isMain ? 3.2 : 1.8);
+        e.windupTimer = 0;
+        e.telegraphMesh.visible = false;
+        this.damageEnemy(
+          e,
+          isMain ? baseFinisherDmg : Math.round(baseFinisherDmg * 0.62),
+          e.pos.x - playerPos.x,
+          e.pos.z - playerPos.z,
+          24,
+          playerElement,
+          ev,
+          isMain ? 65 : 35,
+          comboTier,
+          dmgScale * combo.multiplier,
+          { kind: 'team_combo', pos: playerPos },
+        );
+      }
+    }
+
+    const allyNames = squadAttackers.map((s) => s.name).join(' + ');
+    this.teamComboCallout = {
+      id: combo.id,
+      name: combo.name,
+      multiplier: combo.multiplier,
+      participants: `${playerName} + ${allyNames || 'Squad'}`,
+      bonusLabel: interruptedLink
+        ? 'RIVAL LINK SHATTERED · +35% SYNC REFUND'
+        : combo.bonusLabel,
+      primaryHex: combo.primaryHex,
+      secondaryHex: combo.secondaryHex,
+      tertiaryHex: combo.tertiaryHex,
+    };
+    this.teamComboCalloutTimer = 3.1;
+    this.stageBanner = interruptedLink
+      ? 'TRI-CONVERGENCE COUNTER · RIVAL LINK BROKEN (+35% SYNC)'
+      : 'TRI-CONVERGENCE FINISHER · 3-PERSON PRISM DETONATION';
+    this.stageBannerTimer = 2.8;
+
+    ev.teamComboTriggered = combo;
+    ev.hitstopSec = 0.08;
+    ev.cameraShake = 1.25;
+    ev.bindingDelta += 22;
+    ev.scoreDelta += 1400;
+    ev.sfxHeavyHit = true;
+
+    return { triggered: true, targetPos: primary.pos.clone(), events: ev };
   }
 
   /**
@@ -1269,7 +2406,7 @@ export class BanqCombatSystem {
         const d = Math.hypot(e.pos.x - playerPos.x, e.pos.z - playerPos.z);
         if (d < 13.5 + e.radius) {
           e.slowTimer = 4.2;
-          this.damageEnemy(e, Math.round(26 * dmgScale), e.pos.x - playerPos.x, e.pos.z - playerPos.z, 10, stance, ev, 12, comboTier, dmgScale);
+          this.damageEnemy(e, Math.round(26 * dmgScale), e.pos.x - playerPos.x, e.pos.z - playerPos.z, 10, stance, ev, 12, comboTier, dmgScale, { kind: 'player', pos: playerPos });
         }
       }
       ev.cameraShake = 0.48 + (comboTier - 1) * 0.1;
@@ -1287,7 +2424,7 @@ export class BanqCombatSystem {
         if (d < 15.5) {
           e.vel.x += (dx / Math.max(0.5, d)) * 24;
           e.vel.z += (dz / Math.max(0.5, d)) * 24;
-          this.damageEnemy(e, Math.round(32 * dmgScale), -dx, -dz, 6, stance, ev, 14, comboTier, dmgScale);
+          this.damageEnemy(e, Math.round(32 * dmgScale), -dx, -dz, 6, stance, ev, 14, comboTier, dmgScale, { kind: 'player', pos: playerPos });
         }
       }
       grantAirLift = 11.5;
@@ -1315,7 +2452,7 @@ export class BanqCombatSystem {
         const across = Math.abs(-rx * fwdZ + rz * fwdX);
         if (along > 0.5 && along < 19.5 && across < 4.5 + e.radius) {
           e.staggerTimer = 1.3;
-          this.damageEnemy(e, Math.round(38 * dmgScale), fwdX, fwdZ, 18, stance, ev, 18, comboTier, dmgScale);
+          this.damageEnemy(e, Math.round(38 * dmgScale), fwdX, fwdZ, 18, stance, ev, 18, comboTier, dmgScale, { kind: 'player', pos: playerPos });
         }
       }
       ev.cameraShake = 0.65 + (comboTier - 1) * 0.12;
@@ -1365,7 +2502,7 @@ export class BanqCombatSystem {
       const dz = enemy.pos.z - impactZ;
       const dist = Math.hypot(dx, dz);
       if (dist > range + enemy.radius) continue;
-      this.damageEnemy(enemy, finalDmg, dx, dz, 22, stance, ev, isAirborne ? 44 : 34, comboTier, multBoost);
+      this.damageEnemy(enemy, finalDmg, dx, dz, 22, stance, ev, isAirborne ? 44 : 34, comboTier, multBoost, { kind: 'player', pos: playerPos });
     }
 
     ev.hitstopSec = ev.sfxHits > 0 ? 0.068 : 0.025;
@@ -1413,31 +2550,59 @@ export class BanqCombatSystem {
       parried = true;
     }
 
+    // Check Rival Link Attack or Rival Telegraph parry!
+    let interruptedRivalLink = false;
+    let parriedRival: CombatEnemy | null = null;
+    if (this.activeRivalCrewId) {
+      const crew = this.rivalCrews.find((c) => c.spec.id === this.activeRivalCrewId);
+      if (crew && crew.engaged) {
+        if (crew.linkAttackActive) {
+          crew.linkAttackActive = false;
+          crew.linkAttackTimer = 0;
+          crew.linkAttackCooldown = 11.0;
+          this.rivalLinkLine.visible = false;
+          parried = true;
+          interruptedRivalLink = true;
+        }
+        for (const m of crew.members) {
+          if (!m.dead && m.windupTimer > 0 && m.pos.distanceTo(playerPos) < 26) {
+            parried = true;
+            parriedRival = m;
+          }
+        }
+      }
+    }
+
     if (parried) {
       this.spawnShockRing(playerPos.x, playerPos.y + 0.9, playerPos.z, '#ffe08a', 0.8, 13.0, 0.48);
       this.emitSparks(playerPos.x, playerPos.y + 1.4, playerPos.z, 46, '#ffe08a', 20, 8);
       ev.bindingDelta += 22;
-      ev.scoreDelta += 650;
+      ev.squadSyncDelta += interruptedRivalLink ? 35 : 20;
+      ev.scoreDelta += interruptedRivalLink ? 950 : 650;
       ev.hitstopSec = 0.065;
       ev.cameraShake = 0.8;
       ev.sfxHits += 1;
       ev.sfxHeavyHit = true;
 
-      if (boss) {
+      const counterTarget = boss ?? parriedRival;
+      if (counterTarget) {
         this.damageEnemy(
-          boss,
+          counterTarget,
           Math.round(38 * multBoost),
-          boss.pos.x - playerPos.x,
-          boss.pos.z - playerPos.z,
+          counterTarget.pos.x - playerPos.x,
+          counterTarget.pos.z - playerPos.z,
           12,
           stance,
           ev,
-          45,
+          48,
           comboTier,
           multBoost,
+          { kind: 'player', pos: playerPos },
         );
       }
-      this.stageBanner = 'PERFECT PARRY · +22% BINDING & BOSS STAGGER';
+      this.stageBanner = interruptedRivalLink
+        ? 'RIVAL LINK INTERRUPTED · +35% SQUAD SYNC & GUARD BREAK'
+        : 'PERFECT PARRY · +22% BINDING & STAGGER';
       this.stageBannerTimer = 2.4;
     }
 
@@ -1469,7 +2634,7 @@ export class BanqCombatSystem {
       const d = Math.hypot(dx, dz);
       if (d < 25.5 + e.radius) {
         e.staggerTimer = 2.2;
-        this.damageEnemy(e, Math.round(95 * dmgScale), dx, dz, 26, 'fire_ai', ev, 50, comboTier, dmgScale);
+        this.damageEnemy(e, Math.round(95 * dmgScale), dx, dz, 26, 'fire_ai', ev, 50, comboTier, dmgScale, { kind: 'player', pos: playerPos });
       }
     }
 
@@ -1508,7 +2673,7 @@ export class BanqCombatSystem {
       const d = Math.hypot(dx, dz);
       if (d < blastRadius + e.radius) {
         e.staggerTimer = Math.max(e.staggerTimer, 1.8);
-        this.damageEnemy(e, blastDmg, dx, dz, 25, 'fire_ai', ev, 45, comboTier, dmgScale);
+        this.damageEnemy(e, blastDmg, dx, dz, 25, 'fire_ai', ev, 45, comboTier, dmgScale, { kind: 'player', pos: epicenter });
       }
     }
 
@@ -1545,8 +2710,164 @@ export class BanqCombatSystem {
     return true;
   }
 
+  private getEnemyDisplayName(e: CombatEnemy): string {
+    if (e.isBoss) return 'Resonance Colossus';
+    if (e.rivalName) return e.rivalName;
+    switch (e.archetype) {
+      case 'hive_drone':
+        return 'Hive AI Drone';
+      case 'nano_sentinel':
+        return 'Nano Sentinel';
+      case 'ledger_warden':
+        return 'Ledger Warden';
+      case 'phase_weaver':
+        return 'Phase Weaver';
+      default:
+        return 'Hostile';
+    }
+  }
+
   /**
-   * Fires a squadmate's ranged elemental support projectile (e.g., Wai's slowing Nanite Orb).
+   * Resolves the active locked-on enemy anywhere in the world (Open World + Boss/3v3 Arenas).
+   * Keeps the preferred target while alive & within 82m; otherwise prioritizes Boss/Rival Captain or nearest hostile.
+   */
+  public resolveLockedEnemy(
+    playerPos: THREE.Vector3,
+    preferredId: number | null,
+    lockOnEnabled: boolean,
+    outPos: THREE.Vector3,
+  ): number | null {
+    if (!lockOnEnabled) return null;
+
+    if (preferredId !== null) {
+      const existing = this.enemies.find((e) => e.id === preferredId && !e.dead);
+      if (existing) {
+        const d = Math.hypot(existing.pos.x - playerPos.x, existing.pos.z - playerPos.z);
+        if (d < 85) {
+          outPos.copy(existing.pos);
+          return existing.id;
+        }
+      }
+    }
+
+    // Prioritize Boss or active Rival Captain when in an encounter
+    const boss = this.enemies.find((e) => e.isBoss && !e.dead);
+    if (boss && Math.hypot(boss.pos.x - playerPos.x, boss.pos.z - playerPos.z) < 95) {
+      outPos.copy(boss.pos);
+      return boss.id;
+    }
+
+    if (this.activeRivalCrewId) {
+      const rival =
+        this.enemies.find(
+          (e) => e.rivalCrewId === this.activeRivalCrewId && e.rivalIsCaptain && !e.dead,
+        ) ?? this.enemies.find((e) => e.rivalCrewId === this.activeRivalCrewId && !e.dead);
+      if (rival) {
+        outPos.copy(rival.pos);
+        return rival.id;
+      }
+    }
+
+    // Otherwise lock onto the nearest living enemy within 78m
+    let best: CombatEnemy | null = null;
+    let bestD = 78;
+    for (const e of this.enemies) {
+      if (e.dead) continue;
+      const d = Math.hypot(e.pos.x - playerPos.x, e.pos.z - playerPos.z);
+      if (d < bestD) {
+        bestD = d;
+        best = e;
+      }
+    }
+    if (!best) return null;
+    outPos.copy(best.pos);
+    return best.id;
+  }
+
+  /**
+   * Cycles lock-on to the next living hostile within 78m (O key / HUD button).
+   */
+  public cycleLockedEnemy(playerPos: THREE.Vector3, currentId: number | null): number | null {
+    const candidates = this.enemies
+      .filter((e) => !e.dead && Math.hypot(e.pos.x - playerPos.x, e.pos.z - playerPos.z) < 78)
+      .sort(
+        (a, b) =>
+          Math.hypot(a.pos.x - playerPos.x, a.pos.z - playerPos.z) -
+          Math.hypot(b.pos.x - playerPos.x, b.pos.z - playerPos.z),
+      );
+    if (candidates.length === 0) return null;
+    if (currentId === null) return candidates[0].id;
+    const idx = candidates.findIndex((e) => e.id === currentId);
+    return candidates[(idx + 1) % candidates.length].id;
+  }
+
+  public updateLockReticle(elapsed: number, lockedId: number | null, visible: boolean): void {
+    if (!visible || lockedId === null) {
+      this.lockReticleGroup.visible = false;
+      return;
+    }
+    const target = this.enemies.find((e) => e.id === lockedId && !e.dead);
+    if (!target) {
+      this.lockReticleGroup.visible = false;
+      return;
+    }
+    this.lockReticleGroup.visible = true;
+    this.lockReticleGroup.position.set(target.pos.x, target.pos.y + 0.18, target.pos.z);
+    const radiusScale = target.isBoss ? 1.95 : 1.05;
+    const pulse = 1 + Math.sin(elapsed * 7.5) * 0.08;
+    this.lockReticleOuter.scale.setScalar(radiusScale * pulse);
+    this.lockReticleOuter.rotation.z = elapsed * 1.9;
+    this.lockReticleInner.scale.setScalar(radiusScale);
+    this.lockReticleInner.position.y = target.isBoss ? 3.8 : 1.75;
+    this.lockReticleInner.rotation.z = -elapsed * 2.6;
+    this.lockReticleMat.color.set(
+      target.grindingRailIdx >= 0 || target.wallRiding
+        ? '#67e8f9'
+        : ELEMENT_CONFIGS[target.element].colorHex,
+    );
+  }
+
+  public getLockedTargetHud(
+    playerPos: THREE.Vector3,
+    camera: THREE.PerspectiveCamera,
+    lockedId: number | null,
+  ): LockedTargetHudInfo | null {
+    if (lockedId === null) return null;
+    const target = this.enemies.find((e) => e.id === lockedId && !e.dead);
+    if (!target) return null;
+
+    _lockProj.set(target.pos.x, target.pos.y + (target.isBoss ? 4.4 : 2.15), target.pos.z);
+    _lockProj.project(camera);
+    const inFront = _lockProj.z >= -1 && _lockProj.z <= 1;
+    const screenX = clamp((_lockProj.x + 1) * 0.5, 0.06, 0.94);
+    const screenY = clamp((1 - _lockProj.y) * 0.5, 0.08, 0.9);
+
+    const motionTag: LockedTargetHudInfo['motionTag'] =
+      target.grindingRailIdx >= 0
+        ? 'GRINDING'
+        : target.wallRiding
+          ? 'WALL-RIDING'
+          : target.rivalMounted
+            ? 'BIKE'
+            : '';
+
+    return {
+      enemyId: target.id,
+      name: this.getEnemyDisplayName(target),
+      hp: Math.max(0, Math.round(target.hp)),
+      maxHp: target.maxHp,
+      distanceM: Math.round(Math.hypot(target.pos.x - playerPos.x, target.pos.z - playerPos.z)),
+      element: target.element,
+      colorHex: ELEMENT_CONFIGS[target.element].colorHex,
+      screenX,
+      screenY,
+      inFront,
+      motionTag,
+    };
+  }
+
+  /**
+   * Fires a squadmate's ranged elemental support projectile (Wai's Nanite Orb OR Hover-Bike Twin Bolts).
    */
   public spawnSquadSupportProjectile(opts: {
     origin: THREE.Vector3;
@@ -1557,17 +2878,21 @@ export class BanqCombatSystem {
     damageMult?: number;
     slowTarget: boolean;
     colorHex: string;
+    speed?: number;
+    squadSource?: SquadHitSource;
   }): void {
     const dir = opts.target.clone().sub(opts.origin).normalize();
+    const spd = opts.speed ?? 29;
     this.spawnProjectile({
       fromPlayer: true,
+      squadSource: opts.squadSource ?? null,
       element: opts.element,
       pos: opts.origin,
-      vel: dir.multiplyScalar(27),
+      vel: dir.multiplyScalar(spd),
       damage: opts.damage,
       comboTier: opts.comboTier ?? 1,
       damageMult: opts.damageMult ?? 1,
-      radius: 1.5,
+      radius: 1.65,
       colorHex: opts.colorHex,
       homing: true,
       slowTarget: opts.slowTarget,
@@ -1588,6 +2913,7 @@ export class BanqCombatSystem {
     applySlow: boolean,
     comboTier: TrickTier = 1,
     damageMult = 1,
+    squadSource?: SquadHitSource,
   ): CombatEvents {
     const ev = this.blankEvents();
     const cfg = ELEMENT_CONFIGS[element];
@@ -1601,10 +2927,131 @@ export class BanqCombatSystem {
       const d = Math.hypot(dx, dz);
       if (d <= radius + e.radius) {
         if (applySlow) e.slowTimer = Math.max(e.slowTimer, 3.0);
-        this.damageEnemy(e, damage, dx, dz, 9, element, ev, staggerAmount, comboTier, damageMult);
+        this.damageEnemy(
+          e,
+          damage,
+          dx,
+          dz,
+          9,
+          element,
+          ev,
+          staggerAmount,
+          comboTier,
+          damageMult,
+          squadSource ? { kind: 'squad', source: squadSource } : undefined,
+        );
       }
     }
     return ev;
+  }
+
+  private triggerSynchronizedTeamCombo(
+    enemy: CombatEnemy,
+    baseRefDmg: number,
+    comboTier: TrickTier,
+    damageMult: number,
+    ev: CombatEvents,
+  ): void {
+    const windowSec = 1.85;
+    const now = this.combatClock;
+    if (enemy.teamComboCooldown > 0) return;
+    if (now - enemy.lastPlayerHitTime > windowSec) return;
+
+    // Prune stale squad hits outside the 1.85s simultaneous strike window
+    enemy.recentSquadHits = enemy.recentSquadHits.filter((h) => now - h.time <= windowSec);
+    if (enemy.recentSquadHits.length === 0) return;
+
+    enemy.teamComboCooldown = 2.2;
+    const uniqueAllies = enemy.recentSquadHits;
+    const combo = resolveTeamCombo(
+      enemy.lastPlayerHitElement,
+      uniqueAllies.map((a) => a.element),
+    );
+    const bonusDmg = Math.max(
+      14,
+      Math.round(baseRefDmg * (combo.multiplier - 1) * Math.max(1.0, damageMult * 0.72) + 12),
+    );
+
+    const playerCfg = ELEMENT_CONFIGS[enemy.lastPlayerHitElement];
+    const attackerSources = [
+      { pos: enemy.lastPlayerHitPos.clone(), colorHex: playerCfg.colorHex },
+      ...uniqueAllies.map((a) => ({ pos: a.pos.clone(), colorHex: a.colorHex })),
+    ];
+
+    this.teamComboPulse.triggerPulse({
+      targetPos: enemy.pos,
+      attackerSources,
+      combo,
+      bonusDamage: bonusDmg,
+    });
+
+    // Apply combo-specific tactical secondary effects!
+    if (combo.bonusEffect === 'slow_aoe') {
+      for (const other of this.enemies) {
+        if (other.dead) continue;
+        if (other.pos.distanceTo(enemy.pos) < 13.5) {
+          other.slowTimer = Math.max(other.slowTimer, 4.0);
+        }
+      }
+    } else if (combo.bonusEffect === 'stagger_shatter') {
+      enemy.stagger = Math.min(enemy.maxStagger, enemy.stagger + 36);
+    } else if (combo.bonusEffect === 'heal_shield') {
+      ev.playerHeal += 12;
+    } else if (combo.bonusEffect === 'vortex_pull') {
+      for (const other of this.enemies) {
+        if (other.dead || other.id === enemy.id) continue;
+        const px = enemy.pos.x - other.pos.x;
+        const pz = enemy.pos.z - other.pos.z;
+        const pd = Math.hypot(px, pz);
+        if (pd > 1.5 && pd < 16.0) {
+          other.vel.x += (px / pd) * 20;
+          other.vel.z += (pz / pd) * 20;
+        }
+      }
+    } else if (combo.bonusEffect === 'cooldown_surge') {
+      ev.cooldownShaveSec += 1.4;
+      ev.bindingDelta += 14;
+    } else if (combo.bonusEffect === 'tri_prism') {
+      enemy.stagger = Math.min(enemy.maxStagger, enemy.stagger + 48);
+      ev.bindingDelta += 18;
+    }
+
+    // Apply bonus damage cleanly without recursing into another team combo
+    this.damageEnemy(
+      enemy,
+      bonusDmg,
+      enemy.pos.x - enemy.lastPlayerHitPos.x,
+      enemy.pos.z - enemy.lastPlayerHitPos.z,
+      14,
+      enemy.lastPlayerHitElement,
+      ev,
+      combo.bonusEffect === 'stagger_shatter' ? 32 : 18,
+      comboTier,
+      damageMult * combo.multiplier,
+      { kind: 'team_combo', pos: enemy.lastPlayerHitPos },
+    );
+
+    const allyNames = uniqueAllies.map((a) => a.name).join(' + ');
+    this.teamComboCallout = {
+      id: combo.id,
+      name: combo.name,
+      multiplier: combo.multiplier,
+      participants: `Synced · ${allyNames}`,
+      bonusLabel: combo.bonusLabel,
+      primaryHex: combo.primaryHex,
+      secondaryHex: combo.secondaryHex,
+      tertiaryHex: combo.tertiaryHex,
+    };
+    this.teamComboCalloutTimer = 2.65;
+
+    ev.teamComboTriggered = combo;
+    ev.squadSyncDelta += combo.id === 'tri_convergence' ? 36 : 24;
+    ev.bindingDelta += 12;
+    ev.scoreDelta += Math.round(520 * combo.multiplier);
+    ev.hitstopSec = Math.max(ev.hitstopSec, 0.048);
+    ev.cameraShake = Math.max(ev.cameraShake, combo.id === 'tri_convergence' ? 0.95 : 0.62);
+    ev.sfxHeavyHit = true;
+    enemy.recentSquadHits = [];
   }
 
   private damageEnemy(
@@ -1618,29 +3065,41 @@ export class BanqCombatSystem {
     staggerAmount = 10,
     comboTier: TrickTier = 1,
     damageMult = 1,
+    hitOrigin?:
+      | { kind: 'player'; pos: THREE.Vector3 }
+      | { kind: 'squad'; source: SquadHitSource }
+      | { kind: 'team_combo'; pos: THREE.Vector3 },
   ): void {
-    const isStaggerBonus = enemy.isBoss && enemy.staggerTimer > 0;
+    // Auto-engage a 3v3 Rival Crew the moment you or your squadmates strike any of their members!
+    if (enemy.rivalCrewId && !this.activeRivalCrewId && !this.isBossEncounterActive()) {
+      this.engageRivalCrew(enemy.rivalCrewId);
+    }
+
+    const canStagger = enemy.isBoss || enemy.rivalCrewId !== null;
+    const isStaggerBonus = canStagger && enemy.staggerTimer > 0;
     const staggerMult = isStaggerBonus ? 1.6 : 1.0;
     const finalDmg = Math.round(amount * staggerMult);
     enemy.hp -= finalDmg;
     enemy.hitFlashTimer = 0.16;
 
-    if (enemy.isBoss && enemy.staggerTimer <= 0) {
+    if (canStagger && enemy.staggerTimer <= 0) {
       enemy.stagger = Math.min(enemy.maxStagger, enemy.stagger + staggerAmount);
       if (enemy.stagger >= enemy.maxStagger) {
         enemy.stagger = 0;
-        enemy.staggerTimer = 3.6;
+        enemy.staggerTimer = enemy.isBoss ? 3.6 : 2.8;
         enemy.windupTimer = 0;
         enemy.telegraphMesh.visible = false;
         ev.bossStaggered = true;
-        this.stageBanner = 'BOSS GUARD BROKEN · 1.6× VULNERABILITY';
-        this.stageBannerTimer = 3.2;
-        this.spawnShockRing(enemy.pos.x, enemy.pos.y + 1.5, enemy.pos.z, '#ffe08a', 1.8, 15.0, 0.6);
+        this.stageBanner = enemy.isBoss
+          ? 'BOSS GUARD BROKEN · 1.6× VULNERABILITY'
+          : `${enemy.rivalName.toUpperCase()} GUARD BROKEN · 1.6× DMG`;
+        this.stageBannerTimer = 2.8;
+        this.spawnShockRing(enemy.pos.x, enemy.pos.y + 1.5, enemy.pos.z, '#ffe08a', 1.8, 13.0, 0.55);
       }
     }
 
     const len = Math.hypot(dirX, dirZ) || 1;
-    const kbScale = enemy.isBoss ? 0.28 : 1.0;
+    const kbScale = enemy.isBoss ? 0.28 : enemy.rivalIsCaptain ? 0.52 : 1.0;
     enemy.vel.x += (dirX / len) * knockback * kbScale;
     enemy.vel.z += (dirZ / len) * knockback * kbScale;
 
@@ -1671,19 +3130,56 @@ export class BanqCombatSystem {
 
     ev.sfxHits += 1;
     ev.bindingDelta += enemy.isBoss ? 5 : 7;
+    ev.squadSyncDelta += hitOrigin?.kind === 'squad' ? 6 : 4;
     ev.scoreDelta += finalDmg * 4;
+
+    // Record simultaneous hit timestamps & trigger TeamComboPulse when player + squad strike together!
+    if (enemy.hp > 0 && hitOrigin?.kind !== 'team_combo') {
+      if (hitOrigin?.kind === 'squad') {
+        const src = hitOrigin.source;
+        const existing = enemy.recentSquadHits.find((h) => h.memberId === src.memberId);
+        if (existing) {
+          existing.time = this.combatClock;
+          existing.pos.copy(src.pos);
+          existing.element = src.element;
+        } else {
+          enemy.recentSquadHits.push({
+            memberId: src.memberId,
+            name: src.name,
+            element: src.element,
+            colorHex: src.colorHex,
+            pos: src.pos.clone(),
+            time: this.combatClock,
+          });
+        }
+        this.triggerSynchronizedTeamCombo(enemy, finalDmg, comboTier, damageMult, ev);
+      } else {
+        enemy.lastPlayerHitTime = this.combatClock;
+        enemy.lastPlayerHitElement = stance;
+        if (hitOrigin?.kind === 'player') {
+          enemy.lastPlayerHitPos.copy(hitOrigin.pos);
+        } else {
+          enemy.lastPlayerHitPos.set(enemy.pos.x - dirX, enemy.pos.y, enemy.pos.z - dirZ);
+        }
+        this.triggerSynchronizedTeamCombo(enemy, finalDmg, comboTier, damageMult, ev);
+      }
+    }
 
     if (enemy.hp <= 0) {
       enemy.hp = 0;
       enemy.dead = true;
       enemy.root.visible = false;
-      enemy.respawnTimer = enemy.isTrialEnemy ? 9999 : 22;
+      if (enemy.rivalBike) {
+        enemy.rivalBike.root.visible = false;
+      }
+      enemy.respawnTimer = enemy.isTrialEnemy || enemy.rivalCrewId ? 9999 : 22;
       ev.enemyKilled += 1;
-      ev.scoreDelta += enemy.isBoss ? 3000 : 350;
-      ev.bindingDelta += enemy.isBoss ? 40 : 14;
+      ev.scoreDelta += enemy.isBoss ? 3000 : enemy.rivalIsCaptain ? 1400 : enemy.rivalCrewId ? 850 : 350;
+      ev.bindingDelta += enemy.isBoss ? 40 : enemy.rivalCrewId ? 18 : 14;
+      ev.squadSyncDelta += enemy.rivalCrewId ? 18 : 10;
       this.enemiesDefeated += 1;
-      this.spawnShockRing(enemy.pos.x, enemy.pos.y + 1.0, enemy.pos.z, cfg.colorHex, 1.0, enemy.isBoss ? 18 : 7.5, 0.55);
-      this.emitSparks(enemy.pos.x, enemy.pos.y + 1.8, enemy.pos.z, enemy.isBoss ? 70 : 28, cfg.secondaryHex, 18, 9);
+      this.spawnShockRing(enemy.pos.x, enemy.pos.y + 1.0, enemy.pos.z, cfg.colorHex, 1.0, enemy.isBoss ? 18 : 8.5, 0.55);
+      this.emitSparks(enemy.pos.x, enemy.pos.y + 1.8, enemy.pos.z, enemy.isBoss ? 70 : 32, cfg.secondaryHex, 18, 9);
     }
   }
 
@@ -1693,6 +3189,9 @@ export class BanqCombatSystem {
       cameraShake: 0,
       scoreDelta: 0,
       bindingDelta: 0,
+      squadSyncDelta: 0,
+      playerHeal: 0,
+      cooldownShaveSec: 0,
       playerDamageTaken: 0,
       enemyKilled: 0,
       waveClearedBanner: '',
@@ -1702,6 +3201,8 @@ export class BanqCombatSystem {
       surgeCollected: false,
       surgeLabel: '',
       bossStaggered: false,
+      teamComboTriggered: null,
+      rivalCrewDefeatedName: '',
     };
   }
 
@@ -1713,9 +3214,12 @@ export class BanqCombatSystem {
     playerInvuln: boolean,
     inCavern: boolean,
     cameraPos: THREE.Vector3,
+    playerRidingBike = false,
+    trickPark?: WorldTrickPark,
   ): CombatEvents {
     const safeDt = Math.min(dt, 0.05);
     const ev = this.blankEvents();
+    this.combatClock += safeDt;
 
     if (this.waveBannerTimer > 0) {
       this.waveBannerTimer = Math.max(0, this.waveBannerTimer - safeDt);
@@ -1725,6 +3229,13 @@ export class BanqCombatSystem {
       this.stageBannerTimer = Math.max(0, this.stageBannerTimer - safeDt);
       if (this.stageBannerTimer === 0) this.stageBanner = '';
     }
+    if (this.teamComboCalloutTimer > 0) {
+      this.teamComboCalloutTimer = Math.max(0, this.teamComboCalloutTimer - safeDt);
+      if (this.teamComboCalloutTimer === 0) this.teamComboCallout = null;
+    }
+
+    // Update TeamComboPulse 3D converging arcs, burst particles & multiplier tags
+    this.teamComboPulse.update(safeDt);
 
     // 0. Update Confined Boss Arena Boundary & Interactive Elemental Surge Nodes
     const bossLive = this.isBossEncounterActive();
@@ -1755,6 +3266,7 @@ export class BanqCombatSystem {
             ev.surgeCollected = true;
             ev.surgeLabel = node.label;
             ev.bindingDelta += 18;
+            ev.squadSyncDelta += 18;
             ev.scoreDelta += 450;
             ev.sfxHits += 1;
             const cfg = ELEMENT_CONFIGS[node.element];
@@ -1770,6 +3282,222 @@ export class BanqCombatSystem {
       }
     } else if (this.arenaBoundaryGroup.visible) {
       this.setBossArenaStageVisuals(false);
+    }
+
+    // 0B. Update 8 Scattered 3v3 Rival Biker Gangs & Urban Tournament Squads
+    let activeCrew: RivalCrewState | null = null;
+    if (!inCavern) {
+      for (const crew of this.rivalCrews) {
+        if (crew.disengageGrace > 0) {
+          crew.disengageGrace = Math.max(0, crew.disengageGrace - safeDt);
+        }
+        if (crew.defeated) continue;
+
+        if (crew.engaged && crew.spec.id === this.activeRivalCrewId) {
+          activeCrew = crew;
+          continue;
+        }
+
+        // Unengaged Rival Crew: patrol highways on Hover Bikes OR hold urban formation!
+        crew.patrolPhase += safeDt * (crew.spec.kind === 'biker_gang' ? 0.48 : 0.25);
+        let closestDist = Infinity;
+
+        for (let i = 0; i < crew.members.length; i++) {
+          const m = crew.members[i];
+          if (m.dead) continue;
+
+          if (crew.spec.kind === 'biker_gang' && m.rivalBike) {
+            m.rivalMounted = true;
+            const ang = crew.patrolPhase + i * 0.42;
+            const radX = crew.spec.patrolRadius * (i === 0 ? 1.0 : 0.9);
+            const radZ = crew.spec.patrolRadius * 0.68 * (i === 0 ? 1.0 : 1.06);
+            const px = crew.center.x + Math.cos(ang) * radX;
+            const pz = crew.center.z + Math.sin(ang) * radZ;
+            const tx = -Math.sin(ang) * radX;
+            const tz = Math.cos(ang) * radZ;
+            const yaw = Math.atan2(-tx, -tz);
+            const gy = groundHeightAt(px, pz);
+            const hoverY = gy + 2.5 + Math.sin(elapsed * 2.6 + i * 1.4) * 0.35;
+
+            m.pos.set(px, hoverY, pz);
+            m.yaw = yaw;
+            m.rivalBike.root.visible = true;
+            m.rivalBike.root.position.set(px, hoverY, pz);
+            m.rivalBike.root.rotation.set(0.04, yaw, -0.22);
+            m.rivalBike.updateVisuals(elapsed, 0.72, false, Math.max(0.6, hoverY - gy), true);
+            m.rivalBike.root.updateMatrixWorld(true);
+            m.rivalBike.seatAnchor.getWorldPosition(_v1);
+            m.rivalBike.seatAnchor.getWorldQuaternion(_quatTmp);
+            m.root.position.copy(_v1);
+            m.root.quaternion.copy(_quatTmp);
+          } else {
+            m.rivalMounted = false;
+            const spread = i === 0 ? 0 : i === 1 ? -4.8 : 4.8;
+            const back = i === 0 ? 0 : 3.2;
+            const px = crew.center.x + spread;
+            const pz = crew.center.z + back;
+            const gy = groundHeightAt(px, pz) + 0.22;
+            m.pos.set(px, gy, pz);
+            m.yaw = Math.atan2(-(playerPos.x - px), -(playerPos.z - pz));
+            m.root.position.copy(m.pos);
+            m.root.rotation.set(0, m.yaw, 0);
+          }
+
+          m.hpBarGroup.visible = true;
+          m.hpBarGroup.lookAt(cameraPos);
+          const ratio = clamp(m.hp / m.maxHp, 0.001, 1);
+          m.hpBarFill.scale.x = ratio;
+          m.hpBarFill.position.x = -(1 - ratio) * 0.99;
+
+          const dMem = Math.hypot(playerPos.x - m.pos.x, playerPos.z - m.pos.z);
+          if (dMem < closestDist) closestDist = dMem;
+        }
+
+        // Pull-up auto-engage when riding or skating into a rival crew's territory!
+        const distCenter = Math.hypot(playerPos.x - crew.center.x, playerPos.z - crew.center.z);
+        if (
+          !this.isAnyArenaEncounterActive() &&
+          crew.disengageGrace <= 0 &&
+          (distCenter < 25 || closestDist < 18)
+        ) {
+          this.engageRivalCrew(crew.spec.id);
+          activeCrew = crew;
+        }
+      }
+
+      // Active 3v3 Rival Arena Encounter Logic
+      if (activeCrew) {
+        this.rivalArenaGroup.visible = true;
+        this.rivalArenaMat.opacity = 0.17 + Math.sin(elapsed * 3.6) * 0.06;
+
+        const aliveMembers = activeCrew.members.filter((m) => !m.dead);
+        if (aliveMembers.length === 0) {
+          // 3v3 VICTORY!
+          activeCrew.defeated = true;
+          activeCrew.engaged = false;
+          this.activeRivalCrewId = null;
+          this.rivalArenaGroup.visible = false;
+          this.rivalLinkLine.visible = false;
+          for (const n of this.rivalSurgeNodes) n.root.visible = false;
+          for (const m of activeCrew.members) {
+            if (m.rivalBike) m.rivalBike.root.visible = false;
+          }
+
+          ev.rivalCrewDefeatedName = activeCrew.spec.name;
+          ev.scoreDelta += 2400 * activeCrew.spec.tier;
+          ev.bindingDelta += 35;
+          ev.squadSyncDelta += 45;
+          ev.playerHeal += 25;
+          ev.waveClearedBanner = `${activeCrew.spec.name.toUpperCase()} DEFEATED`;
+          this.waveBanner = `${activeCrew.spec.name.toUpperCase()} · 3V3 VICTORY`;
+          this.waveBannerTimer = 3.2;
+          this.stageBanner = `${activeCrew.spec.tierLabel} CREW CLEARED · +${2400 * activeCrew.spec.tier} PTS & +25 HP`;
+          this.stageBannerTimer = 3.4;
+          const cy = groundHeightAt(activeCrew.center.x, activeCrew.center.z) + 1.0;
+          this.spawnShockRing(activeCrew.center.x, cy, activeCrew.center.z, activeCrew.spec.accentHex, 2.0, 28.0, 0.85);
+          this.spawnShockRing(activeCrew.center.x, cy + 1.4, activeCrew.center.z, '#ffe08a', 1.4, 22.0, 0.72);
+          this.emitSparks(activeCrew.center.x, cy + 1.6, activeCrew.center.z, 64, '#ffe08a', 22, 10);
+        } else {
+          // Portable Rival Arena Surge Nodes
+          for (const node of this.rivalSurgeNodes) {
+            node.root.visible = true;
+            if (node.cooldown > 0) {
+              node.cooldown = Math.max(0, node.cooldown - safeDt);
+              node.crystal.visible = false;
+              node.mat.emissiveIntensity = 0.25;
+            } else {
+              node.crystal.visible = true;
+              node.crystal.rotation.y = elapsed * 2.4;
+              node.crystal.position.y = 2.55 + Math.sin(elapsed * 3.8 + node.pos.x) * 0.35;
+              node.ring.rotation.z = elapsed * 1.6;
+              node.mat.emissiveIntensity = 1.65 + Math.sin(elapsed * 5.0) * 0.4;
+
+              const distNode = Math.hypot(playerPos.x - node.pos.x, playerPos.z - node.pos.z);
+              if (distNode < 4.8) {
+                node.cooldown = 11.0;
+                ev.surgeCollected = true;
+                ev.surgeLabel = node.label;
+                ev.bindingDelta += 14;
+                ev.squadSyncDelta += 24;
+                ev.scoreDelta += 450;
+                ev.sfxHits += 1;
+                this.spawnShockRing(node.pos.x, node.pos.y - 1.6, node.pos.z, '#ffe08a', 1.0, 11.0, 0.48);
+                this.emitSparks(node.pos.x, node.pos.y, node.pos.z, 28, '#ffe08a', 16, 7);
+                this.stageBanner = `${node.label} ABSORBED · +24% SQUAD SYNC & COOLDOWNS RESET`;
+                this.stageBannerTimer = 2.6;
+                const lead = aliveMembers[0];
+                if (lead) lead.stagger = Math.min(lead.maxStagger, lead.stagger + 16);
+              }
+            }
+          }
+
+          // Biker Gangs match player's mode: 3v3 Hover-Bike Dogfight if riding, or dismount & park bikes on perimeter!
+          if (activeCrew.spec.kind === 'biker_gang') {
+            for (let i = 0; i < activeCrew.members.length; i++) {
+              const m = activeCrew.members[i];
+              if (m.dead || !m.rivalBike) continue;
+              m.rivalMounted = playerRidingBike;
+              if (!playerRidingBike) {
+                // Park dark-chrome hover bike neatly around the 3v3 arena perimeter!
+                const parkAng = (i / 3) * Math.PI * 2 + 0.5;
+                const bx = activeCrew.center.x + Math.cos(parkAng) * 35;
+                const bz = activeCrew.center.z + Math.sin(parkAng) * 35;
+                const by = groundHeightAt(bx, bz) + 1.05 + Math.sin(elapsed * 2.4 + i) * 0.14;
+                m.rivalBike.root.visible = true;
+                m.rivalBike.root.position.set(bx, by, bz);
+                m.rivalBike.root.rotation.set(0, Math.atan2(-(activeCrew.center.x - bx), -(activeCrew.center.z - bz)), 0);
+                m.rivalBike.updateVisuals(elapsed, 0.12, false, 1.05, false);
+              }
+            }
+          }
+
+          // Telegraphed Crimson RIVAL LINK ATTACK (interruptible with Parry X / Guard Break B / Team Finisher G!)
+          if (aliveMembers.length >= 2) {
+            const linkA = aliveMembers[0];
+            const linkB = aliveMembers[1];
+            if (!activeCrew.linkAttackActive) {
+              activeCrew.linkAttackCooldown -= safeDt;
+              this.rivalLinkLine.visible = false;
+              if (activeCrew.linkAttackCooldown <= 0) {
+                activeCrew.linkAttackActive = true;
+                activeCrew.linkAttackTimer = 2.6;
+                this.stageBanner = `${activeCrew.spec.name.toUpperCase()} · RIVAL LINK INCOMING — PARRY (X) OR TEAM FINISHER (G)`;
+                this.stageBannerTimer = 2.6;
+              }
+            } else {
+              activeCrew.linkAttackTimer -= safeDt;
+              this.rivalLinkPositions[0] = linkA.pos.x;
+              this.rivalLinkPositions[1] = linkA.pos.y + 1.9;
+              this.rivalLinkPositions[2] = linkA.pos.z;
+              this.rivalLinkPositions[3] = linkB.pos.x;
+              this.rivalLinkPositions[4] = linkB.pos.y + 1.9;
+              this.rivalLinkPositions[5] = linkB.pos.z;
+              (this.rivalLinkLine.geometry.attributes.position as THREE.BufferAttribute).needsUpdate = true;
+              this.rivalLinkMat.opacity = 0.6 + Math.sin(elapsed * 24) * 0.35;
+              this.rivalLinkLine.visible = true;
+
+              if (activeCrew.linkAttackTimer <= 0) {
+                activeCrew.linkAttackActive = false;
+                activeCrew.linkAttackCooldown = 10.5;
+                this.rivalLinkLine.visible = false;
+                const linkDmg = 13 + activeCrew.spec.tier * 2;
+                this.spawnShockRing(linkA.pos.x, linkA.pos.y + 0.5, linkA.pos.z, '#ef4444', 1.6, 22.0, 1.15, true, linkDmg);
+                this.spawnShockRing(linkB.pos.x, linkB.pos.y + 0.5, linkB.pos.z, '#f97316', 1.6, 22.0, 1.15, true, linkDmg);
+                this.emitSparks(linkA.pos.x, linkA.pos.y + 1.8, linkA.pos.z, 26, '#ef4444', 18, 8);
+                this.emitSparks(linkB.pos.x, linkB.pos.y + 1.8, linkB.pos.z, 26, '#f97316', 18, 8);
+                ev.cameraShake = Math.max(ev.cameraShake, 0.65);
+              }
+            }
+          } else {
+            activeCrew.linkAttackActive = false;
+            this.rivalLinkLine.visible = false;
+          }
+        }
+      } else if (this.rivalArenaGroup.visible) {
+        this.rivalArenaGroup.visible = false;
+        this.rivalLinkLine.visible = false;
+        for (const n of this.rivalSurgeNodes) n.root.visible = false;
+      }
     }
 
     // 1. Update melee arc slash fade
@@ -1847,10 +3575,10 @@ export class BanqCombatSystem {
         continue;
       }
 
-      // Homing steering for Dante's AI seekers
+      // Homing steering for Dante's AI seekers & squad hover-bike bolts
       if (p.fromPlayer && p.homing) {
         let bestEnemy: CombatEnemy | null = null;
-        let bestD = 32;
+        let bestD = 38;
         for (const e of this.enemies) {
           if (e.dead) continue;
           const d = p.pos.distanceTo(e.pos);
@@ -1875,9 +3603,21 @@ export class BanqCombatSystem {
         for (const e of this.enemies) {
           if (e.dead) continue;
           const d = Math.hypot(e.pos.x - p.pos.x, e.pos.z - p.pos.z);
-          if (d < p.radius + e.radius && Math.abs(e.pos.y + 1.6 - p.pos.y) < 3.6) {
+          if (d < p.radius + e.radius && Math.abs(e.pos.y + 1.6 - p.pos.y) < 4.2) {
             if (p.slowTarget) e.slowTimer = 3.8;
-            this.damageEnemy(e, p.damage, p.vel.x, p.vel.z, 9, p.element, ev, 10, p.comboTier, p.damageMult);
+            this.damageEnemy(
+              e,
+              p.damage,
+              p.vel.x,
+              p.vel.z,
+              9,
+              p.element,
+              ev,
+              10,
+              p.comboTier,
+              p.damageMult,
+              p.squadSource ? { kind: 'squad', source: p.squadSource } : { kind: 'player', pos: playerPos },
+            );
             p.active = false;
             p.mesh.visible = false;
             break;
@@ -1885,7 +3625,7 @@ export class BanqCombatSystem {
         }
       } else if (!inCavern && !playerInvuln) {
         const d = Math.hypot(playerPos.x - p.pos.x, playerPos.z - p.pos.z);
-        if (d < p.radius + 0.9 && Math.abs(playerPos.y + 1.1 - p.pos.y) < 2.2) {
+        if (d < p.radius + 1.05 && Math.abs(playerPos.y + 1.1 - p.pos.y) < 2.6) {
           const dmg = playerShieldActive ? Math.round(p.damage * 0.35) : p.damage;
           ev.playerDamageTaken += dmg;
           ev.cameraShake = Math.max(ev.cameraShake, 0.45);
@@ -1918,8 +3658,11 @@ export class BanqCombatSystem {
     // 6. Update Enemies & AI Telegraphs
     if (!inCavern) {
       for (const e of this.enemies) {
+        if (e.teamComboCooldown > 0) {
+          e.teamComboCooldown = Math.max(0, e.teamComboCooldown - safeDt);
+        }
         if (e.dead) {
-          if (!e.isTrialEnemy) {
+          if (!e.isTrialEnemy && !e.rivalCrewId) {
             e.respawnTimer -= safeDt;
             if (e.respawnTimer <= 0) {
               e.dead = false;
@@ -1932,6 +3675,11 @@ export class BanqCombatSystem {
           continue;
         }
 
+        // Unengaged Rival Crew members are animated smoothly in Section 0B above
+        if (e.rivalCrewId && e.rivalCrewId !== this.activeRivalCrewId) {
+          continue;
+        }
+
         // Hit flash & status timers
         if (e.hitFlashTimer > 0) {
           e.hitFlashTimer = Math.max(0, e.hitFlashTimer - safeDt);
@@ -1940,6 +3688,16 @@ export class BanqCombatSystem {
         }
         if (e.slowTimer > 0) e.slowTimer = Math.max(0, e.slowTimer - safeDt);
         if (e.staggerTimer > 0) e.staggerTimer = Math.max(0, e.staggerTimer - safeDt);
+        if (e.railRegrabCooldown > 0) e.railRegrabCooldown = Math.max(0, e.railRegrabCooldown - safeDt);
+        if (e.wallRegrabCooldown > 0) e.wallRegrabCooldown = Math.max(0, e.wallRegrabCooldown - safeDt);
+
+        // Knock staggered enemy off rails or walls cleanly
+        if (e.staggerTimer > 0 && (e.grindingRailIdx >= 0 || e.wallRiding)) {
+          e.grindingRailIdx = -1;
+          e.wallRiding = false;
+          e.railRegrabCooldown = 1.6;
+          e.wallRegrabCooldown = 1.6;
+        }
 
         // Boss cycles regional elemental affinity every 9 seconds
         if (e.isBoss) {
@@ -1959,38 +3717,159 @@ export class BanqCombatSystem {
         const dx = playerPos.x - e.pos.x;
         const dz = playerPos.z - e.pos.z;
         const distPlayer = Math.hypot(dx, dz);
-        const aggroRange = e.isTrialEnemy ? 85 : 52;
+        const aggroRange = e.isTrialEnemy || e.rivalCrewId ? 90 : 52;
         const speedMul = e.slowTimer > 0 ? 0.52 : 1.0;
 
         // Damp velocity (knockback + dash)
         e.vel.x = THREE.MathUtils.damp(e.vel.x, 0, 5.2, safeDt);
         e.vel.z = THREE.MathUtils.damp(e.vel.z, 0, 5.2, safeDt);
 
-        if (distPlayer < aggroRange && e.staggerTimer <= 0) {
+        // =====================================================================
+        // ENEMY PARKOUR: RAIL GRINDING & WALL-RIDING (Agile Constructs & Rivals!)
+        // =====================================================================
+        let enemyOnParkour = false;
+        if (e.canParkour && !e.isBoss && !e.rivalMounted && trickPark && distPlayer < aggroRange && e.staggerTimer <= 0) {
+          // A. Currently Grinding a Rail
+          if (e.grindingRailIdx >= 0) {
+            enemyOnParkour = true;
+            e.grindTimer += safeDt;
+            const targetSpd = (e.rivalCrewId ? 23.5 : 21.0) * speedMul;
+            e.grindSpeed = THREE.MathUtils.damp(e.grindSpeed, targetSpd, 4.5, safeDt);
+            e.grindDist += e.grindDir * e.grindSpeed * safeDt;
+
+            const sample = trickPark.sampleRail(e.grindingRailIdx, e.grindDist, _parkourRailPos, _parkourRailTan);
+            e.grindDist = sample.wrappedDist;
+            e.pos.set(_parkourRailPos.x, _parkourRailPos.y + 0.16, _parkourRailPos.z);
+
+            const dirX = _parkourRailTan.x * e.grindDir;
+            const dirZ = _parkourRailTan.z * e.grindDir;
+            e.yaw = Math.atan2(-dirX, -dirZ);
+
+            e.parkourSparkTimer -= safeDt;
+            if (e.parkourSparkTimer <= 0) {
+              e.parkourSparkTimer = 0.095;
+              this.emitSparks(e.pos.x, e.pos.y + 0.08, e.pos.z, 4, ELEMENT_CONFIGS[e.element].colorHex, 8, 3.4);
+            }
+
+            // Fire ranged bolts while grinding!
+            e.attackCooldown -= safeDt * speedMul;
+            if (e.attackCooldown <= 0 && distPlayer < 34) {
+              e.attackCooldown = 2.4;
+              this.executeEnemyAttack(e, playerPos, dx, dz, distPlayer, playerShieldActive, playerInvuln, ev);
+            }
+
+            if (sample.reachedEnd || e.grindTimer > 3.1 || distPlayer > 44) {
+              e.grindingRailIdx = -1;
+              e.railRegrabCooldown = 2.6;
+              e.vel.x = dirX * 14;
+              e.vel.z = dirZ * 14;
+              this.emitSparks(e.pos.x, e.pos.y + 0.3, e.pos.z, 10, ELEMENT_CONFIGS[e.element].secondaryHex, 12, 5);
+            }
+          }
+          // B. Currently Wall-Riding a Billboard / Parkour Wall
+          else if (e.wallRiding) {
+            enemyOnParkour = true;
+            e.wallRideTimer += safeDt;
+            const wallSpd = (e.rivalCrewId ? 22.0 : 19.5) * speedMul;
+            const moveX = e.wallTangent.x * e.wallMoveSign;
+            const moveZ = e.wallTangent.z * e.wallMoveSign;
+            e.pos.x += moveX * wallSpd * safeDt;
+            e.pos.z += moveZ * wallSpd * safeDt;
+            e.pos.y += Math.max(-0.8, 1.8 - e.wallRideTimer * 2.0) * safeDt;
+            e.yaw = Math.atan2(-moveX, -moveZ);
+
+            e.parkourSparkTimer -= safeDt;
+            if (e.parkourSparkTimer <= 0) {
+              e.parkourSparkTimer = 0.095;
+              this.emitSparks(e.pos.x, e.pos.y + 0.65, e.pos.z, 4, e.wallColor, 8, 3.2);
+            }
+
+            const stillOnWall = trickPark.findWallRideSurface(e.pos, 3.0);
+            if (!stillOnWall || e.wallRideTimer > 1.45) {
+              e.wallRiding = false;
+              e.wallRegrabCooldown = 2.8;
+              e.vel.x = e.wallNormal.x * 15 + moveX * 12;
+              e.vel.z = e.wallNormal.z * 15 + moveZ * 12;
+              this.emitSparks(e.pos.x, e.pos.y + 0.8, e.pos.z, 12, e.wallColor, 13, 6);
+            }
+          }
+          // C. Opportunistically Snap onto Nearby Grind Rail or Wall-Ride Surface during Combat!
+          else if (e.windupTimer <= 0 && distPlayer > 6.5) {
+            if (e.railRegrabCooldown <= 0) {
+              const railHit = trickPark.findNearestRail(e.pos, 3.8);
+              if (railHit) {
+                e.grindingRailIdx = railHit.railIndex;
+                e.grindDist = railHit.distAlong;
+                const toPlayerDot = dx * railHit.tangent.x + dz * railHit.tangent.z;
+                e.grindDir = toPlayerDot >= 0 ? 1 : -1;
+                e.grindSpeed = 22.0;
+                e.grindTimer = 0;
+                e.pos.set(railHit.point.x, railHit.point.y + 0.16, railHit.point.z);
+                this.emitSparks(railHit.point.x, railHit.point.y, railHit.point.z, 10, railHit.rail.color, 11, 4);
+                enemyOnParkour = true;
+              }
+            }
+            if (!enemyOnParkour && e.wallRegrabCooldown <= 0) {
+              const wallHit = trickPark.findWallRideSurface(e.pos, 2.9);
+              if (wallHit) {
+                e.wallRiding = true;
+                e.wallRideTimer = 0;
+                e.wallNormal.copy(wallHit.normal);
+                e.wallTangent.copy(wallHit.tangent);
+                e.wallColor = wallHit.color;
+                const tanDot = dx * wallHit.tangent.x + dz * wallHit.tangent.z;
+                e.wallMoveSign = tanDot >= 0 ? 1 : -1;
+                e.pos.set(wallHit.point.x, Math.max(e.pos.y, wallHit.point.y + 1.4), wallHit.point.z);
+                this.emitSparks(e.pos.x, e.pos.y + 0.7, e.pos.z, 10, wallHit.color, 11, 4);
+                enemyOnParkour = true;
+              }
+            }
+          }
+        }
+
+        if (!enemyOnParkour && distPlayer < aggroRange && e.staggerTimer <= 0) {
           const desiredYaw = Math.atan2(-dx, -dz);
           const diff = Math.atan2(Math.sin(desiredYaw - e.yaw), Math.cos(desiredYaw - e.yaw));
           e.yaw += diff * (1 - Math.exp(-6 * safeDt));
 
           // Approach / orbit behavior when not winding up
           if (e.windupTimer <= 0) {
-            const preferredDist =
-              e.archetype === 'hive_drone' || e.archetype === 'phase_weaver'
+            const preferredDist = e.rivalMounted
+              ? 18
+              : e.archetype === 'hive_drone' || e.archetype === 'phase_weaver'
                 ? 14
                 : e.isBoss
                   ? 12
-                  : 5.5;
-            const moveSpd = (e.isBoss ? 7.5 : e.archetype === 'ledger_warden' ? 6.5 : 10.2) * speedMul;
-            if (distPlayer > preferredDist + 1.5) {
+                  : e.rivalCrewId
+                    ? e.rivalSlotIndex === 0
+                      ? 8.5
+                      : 11.5
+                    : 5.5;
+            const moveSpd =
+              (e.rivalMounted
+                ? 22.0
+                : e.isBoss
+                  ? 7.5
+                  : e.rivalCrewId
+                    ? 11.4
+                    : e.archetype === 'ledger_warden'
+                      ? 6.5
+                      : 10.2) * speedMul;
+            const orbitDir = e.rivalSlotIndex === 1 ? -1 : 1;
+            if (distPlayer > preferredDist + 1.8) {
               e.pos.x += (dx / distPlayer) * moveSpd * safeDt;
               e.pos.z += (dz / distPlayer) * moveSpd * safeDt;
-            } else if (distPlayer < preferredDist - 2.5) {
-              // Strafe sideways
-              e.pos.x += (-dz / distPlayer) * moveSpd * 0.65 * safeDt;
-              e.pos.z += (dx / distPlayer) * moveSpd * 0.65 * safeDt;
+            } else if (distPlayer < preferredDist - 2.2) {
+              e.pos.x += (-dz / distPlayer) * moveSpd * 0.72 * orbitDir * safeDt;
+              e.pos.z += (dx / distPlayer) * moveSpd * 0.72 * orbitDir * safeDt;
+            } else if (e.rivalCrewId) {
+              // Active 3v3 flank weaving around the player
+              e.pos.x += (-dz / Math.max(1, distPlayer)) * moveSpd * 0.55 * orbitDir * safeDt;
+              e.pos.z += (dx / Math.max(1, distPlayer)) * moveSpd * 0.55 * orbitDir * safeDt;
             }
 
             e.attackCooldown -= safeDt * speedMul;
-            if (e.attackCooldown <= 0 && distPlayer < (e.isBoss ? 34 : 26)) {
+            if (e.attackCooldown <= 0 && distPlayer < (e.isBoss || e.rivalMounted ? 42 : 28)) {
               e.windupTimer = e.windupDuration;
               e.telegraphMesh.visible = true;
             }
@@ -2004,42 +3883,77 @@ export class BanqCombatSystem {
 
             if (e.windupTimer <= 0) {
               e.telegraphMesh.visible = false;
-              e.attackCooldown = e.isBoss ? 2.4 : 2.2 + this.rand() * 1.1;
+              e.attackCooldown = e.isBoss ? 2.4 : e.rivalCrewId ? 2.3 + this.rand() * 1.0 : 2.2 + this.rand() * 1.1;
               this.executeEnemyAttack(e, playerPos, dx, dz, distPlayer, playerShieldActive, playerInvuln, ev);
             }
           }
-        } else {
+        } else if (!enemyOnParkour) {
           e.telegraphMesh.visible = false;
           e.windupTimer = 0;
         }
 
-        e.pos.x += e.vel.x * safeDt;
-        e.pos.z += e.vel.z * safeDt;
+        if (!enemyOnParkour) {
+          e.pos.x += e.vel.x * safeDt;
+          e.pos.z += e.vel.z * safeDt;
+        }
 
-        // Keep trial enemies cleanly inside enlarged 104m Grand Arena bowl
-        if (e.isTrialEnemy) {
+        // Keep trial enemies inside 104m Grand Arena bowl OR engaged rivals inside 44m 3v3 arena
+        if (e.isTrialEnemy && !enemyOnParkour) {
           const rCol = Math.hypot(e.pos.x, e.pos.z);
           if (rCol > 48.0) {
             e.pos.x = (e.pos.x / rCol) * 48.0;
             e.pos.z = (e.pos.z / rCol) * 48.0;
           }
+        } else if (e.rivalCrewId && activeCrew && e.rivalCrewId === activeCrew.spec.id && !enemyOnParkour) {
+          const rx = e.pos.x - activeCrew.center.x;
+          const rz = e.pos.z - activeCrew.center.z;
+          const rr = Math.hypot(rx, rz);
+          if (rr > 41.0) {
+            e.pos.x = activeCrew.center.x + (rx / rr) * 41.0;
+            e.pos.z = activeCrew.center.z + (rz / rr) * 41.0;
+          }
         }
 
         const gy = groundHeightAt(e.pos.x, e.pos.z) + 0.22;
-        e.pos.y = gy;
-        e.root.position.set(
-          e.pos.x,
-          e.pos.y + (e.archetype === 'hive_drone' || e.archetype === 'phase_weaver' ? Math.sin(elapsed * 3.2 + e.id) * 0.35 : 0),
-          e.pos.z,
-        );
-        e.root.rotation.y = e.yaw;
+        if (e.rivalCrewId && e.rivalMounted && e.rivalBike) {
+          const targetHoverY = Math.max(gy + 2.8, Math.min(gy + 11.5, playerPos.y + 0.8 + e.rivalSlotIndex * 0.7));
+          e.pos.y = THREE.MathUtils.damp(e.pos.y, targetHoverY, 4.5, safeDt);
+          e.rivalBike.root.visible = true;
+          e.rivalBike.root.position.set(e.pos.x, e.pos.y + Math.sin(elapsed * 3.6 + e.id) * 0.25, e.pos.z);
+          e.rivalBike.root.rotation.set(0.06, e.yaw, e.rivalSlotIndex === 1 ? 0.24 : -0.24);
+          e.rivalBike.updateVisuals(elapsed, 0.85, e.windupTimer > 0, Math.max(0.6, e.pos.y - gy), true);
+          e.rivalBike.root.updateMatrixWorld(true);
+          e.rivalBike.seatAnchor.getWorldPosition(_v1);
+          e.rivalBike.seatAnchor.getWorldQuaternion(_quatTmp);
+          e.root.position.copy(_v1);
+          e.root.quaternion.copy(_quatTmp);
+        } else if (enemyOnParkour) {
+          e.root.position.copy(e.pos);
+          e.root.rotation.set(
+            e.grindingRailIdx >= 0 ? -0.14 : 0,
+            e.yaw,
+            e.wallRiding ? e.wallMoveSign * 0.56 : 0,
+          );
+        } else {
+          e.pos.y = gy;
+          e.root.position.set(
+            e.pos.x,
+            e.pos.y + (e.archetype === 'hive_drone' || e.archetype === 'phase_weaver' ? Math.sin(elapsed * 3.2 + e.id) * 0.35 : 0),
+            e.pos.z,
+          );
+          e.root.rotation.set(0, e.yaw, 0);
+        }
 
-        // Update HP bar orientation & fill
+        // Update HP bar orientation & fill (hidden for engaged 3v3 rivals because BossArenaMode HUD shows their bars!)
         if (!e.isBoss) {
-          e.hpBarGroup.lookAt(cameraPos);
-          const ratio = clamp(e.hp / e.maxHp, 0.001, 1);
-          e.hpBarFill.scale.x = ratio;
-          e.hpBarFill.position.x = -(1 - ratio) * 0.99;
+          const hideInHud = e.rivalCrewId !== null && e.rivalCrewId === this.activeRivalCrewId;
+          e.hpBarGroup.visible = !hideInHud;
+          if (!hideInHud) {
+            e.hpBarGroup.lookAt(cameraPos);
+            const ratio = clamp(e.hp / e.maxHp, 0.001, 1);
+            e.hpBarFill.scale.x = ratio;
+            e.hpBarFill.position.x = -(1 - ratio) * 0.99;
+          }
         }
       }
     }

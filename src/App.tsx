@@ -9,6 +9,7 @@ import {
   Music,
   Pause,
   Play,
+  ScrollText,
   Sparkles,
   Sun,
   Volume2,
@@ -17,6 +18,7 @@ import {
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { REGION_MUSIC_PROFILES } from './canon/musicPrompts';
+import { DRAFT_STORY_CHAPTERS } from './canon/storyCampaign';
 import {
   BANQ_REGIONS,
   REGION_ORDER,
@@ -31,12 +33,16 @@ import { ControlsPopover } from './components/ControlsPopover';
 import { GameModals } from './components/GameModals';
 import { MusicStudioDrawer } from './components/MusicStudioDrawer';
 import { NpcDialogBox } from './components/NpcDialogBox';
+import { RivalGangTracker } from './components/RivalGangTracker';
+import { SkillTreeDrawer } from './components/SkillTreeDrawer';
+import { StoryJournalDrawer, StoryObjectiveTracker } from './components/StoryModePanel';
 import { TitleScreen } from './components/TitleScreen';
 import { TrickComboOverlay } from './components/TrickComboOverlay';
 import { WorldAtlasDrawer } from './components/WorldAtlasDrawer';
 import { GeneratedRegionTrack } from './world/audio';
 import { CharacterId, ElementStanceId } from './world/combatTypes';
 import { CameraMode } from './world/player';
+import { ProgressionUnitId } from './world/progressionSystem';
 import { BanqWorldEngine, HudSnapshot } from './world/worldEngine';
 
 function formatClock(hours: number): string {
@@ -59,12 +65,46 @@ const INITIAL_HUD: HudSnapshot = {
   speedKmh: 0,
   altitude: 0,
   inMyceliumRave: false,
+  activeSanctuary: null,
   isDancing: false,
   nearPortal: null,
+  nearSanctuaryPortal: null,
   audioActive: false,
   weatherLabel: 'Sunlit Arena',
   fusionBanner: false,
   npcDialog: null,
+  progression: {
+    units: [],
+    activeLeaderLevel: 1,
+    activeLeaderXp: 0,
+    activeLeaderXpToNext: 180,
+    totalUnspentPoints: 6,
+    levelUpBanner: '',
+  },
+  storyMode: {
+    active: true,
+    chapterIndex: 0,
+    totalChapters: DRAFT_STORY_CHAPTERS.length,
+    chapterId: DRAFT_STORY_CHAPTERS[0].id,
+    chapterNumber: DRAFT_STORY_CHAPTERS[0].chapterNumber,
+    seasonTag: DRAFT_STORY_CHAPTERS[0].seasonTag,
+    title: DRAFT_STORY_CHAPTERS[0].title,
+    subtitle: DRAFT_STORY_CHAPTERS[0].subtitle,
+    regionId: DRAFT_STORY_CHAPTERS[0].regionId,
+    waypointLabel: DRAFT_STORY_CHAPTERS[0].waypointLabel,
+    waypointX: DRAFT_STORY_CHAPTERS[0].waypointX,
+    waypointZ: DRAFT_STORY_CHAPTERS[0].waypointZ,
+    objectives: DRAFT_STORY_CHAPTERS[0].objectives.map((o) => ({
+      id: o.id,
+      label: o.label,
+      current: 0,
+      target: o.targetCount,
+      completed: false,
+    })),
+    completedChapterIds: [],
+    campaignComplete: false,
+    storyBanner: '',
+  },
   combat: {
     shellMode: 'title',
     activeCharacter: 'dante',
@@ -73,6 +113,7 @@ const INITIAL_HUD: HudSnapshot = {
     hp: 100,
     maxHp: 100,
     bindingCharge: 45,
+    squadSyncCharge: 55,
     skillCooldown: 0,
     skillMaxCooldown: 2.6,
     heavyCooldown: 0,
@@ -95,9 +136,12 @@ const INITIAL_HUD: HudSnapshot = {
     comboBankedFlash: 0,
     squadName: 'WEST TUNNEL SQUAD',
     squadMembers: [],
+    teamComboCallout: null,
     trialActive: false,
     bossArenaActive: false,
     bossLockOn: true,
+    enemyLockOn: false,
+    lockedTarget: null,
     inColosseumZone: true,
     waveIndex: 0,
     totalWaves: 5,
@@ -107,6 +151,11 @@ const INITIAL_HUD: HudSnapshot = {
     waveBanner: '',
     stageBanner: '',
     boss: null,
+    rivalEncounter: null,
+    rivalCrewsDefeated: 0,
+    rivalCrewsTotal: 8,
+    nearbyRivalPrompt: null,
+    rivalTracker: [],
     stageMarkers: [],
     sfxMuted: false,
   },
@@ -123,6 +172,8 @@ export default function App() {
   const [atlasOpen, setAtlasOpen] = useState(false);
   const [musicOpen, setMusicOpen] = useState(false);
   const [controlsOpen, setControlsOpen] = useState(false);
+  const [skillsOpen, setSkillsOpen] = useState(false);
+  const [storyJournalOpen, setStoryJournalOpen] = useState(false);
   const [timeSlider, setTimeSlider] = useState(10.4);
   const [cycleRunning, setCycleRunning] = useState(false);
   const [painterlyOn, setPainterlyOn] = useState(true);
@@ -167,10 +218,12 @@ export default function App() {
       if (e.repeat) return;
 
       if (e.code === 'Escape') {
-        if (atlasOpen || musicOpen || controlsOpen) {
+        if (atlasOpen || musicOpen || controlsOpen || skillsOpen || storyJournalOpen) {
           setAtlasOpen(false);
           setMusicOpen(false);
           setControlsOpen(false);
+          setSkillsOpen(false);
+          setStoryJournalOpen(false);
           return;
         }
         const mode = hud.combat.shellMode;
@@ -183,6 +236,18 @@ export default function App() {
 
       if (e.code === 'KeyH') {
         setDockOpen((prev) => !prev);
+      } else if (e.code === 'KeyU') {
+        setAtlasOpen(false);
+        setMusicOpen(false);
+        setControlsOpen(false);
+        setStoryJournalOpen(false);
+        setSkillsOpen((prev) => !prev);
+      } else if (e.code === 'KeyN') {
+        setAtlasOpen(false);
+        setMusicOpen(false);
+        setControlsOpen(false);
+        setSkillsOpen(false);
+        setStoryJournalOpen((prev) => !prev);
       } else if (e.code === 'Digit1') {
         engineRef.current?.teleportToRegion('colosseum');
       } else if (e.code === 'Digit2') {
@@ -199,7 +264,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [atlasOpen, musicOpen, controlsOpen, hud.combat.shellMode]);
+  }, [atlasOpen, musicOpen, controlsOpen, skillsOpen, storyJournalOpen, hud.combat.shellMode]);
 
   const handleSelectStarter = (char: CharacterId) => {
     setSelectedStarter(char);
@@ -273,7 +338,10 @@ export default function App() {
   const currentMusic = REGION_MUSIC_PROFILES[hud.region];
   const isPlaying = hud.combat.shellMode === 'playing';
   const isTitle = hud.combat.shellMode === 'title';
-  const inBossArenaMode = isPlaying && hud.combat.bossArenaActive && hud.combat.boss !== null;
+  const inBossArenaMode =
+    isPlaying &&
+    hud.combat.bossArenaActive &&
+    (hud.combat.boss !== null || hud.combat.rivalEncounter !== null);
 
   return (
     <div className="relative w-screen h-screen overflow-hidden bg-[#0e1117]">
@@ -315,11 +383,12 @@ export default function App() {
         />
       )}
 
-      {/* Dedicated Confined Boss Arena Mode HUD (Replaces Open-World HUD on Boss Encounter!) */}
+      {/* Dedicated Confined Boss & 3v3 Rival Arena Mode HUD (Replaces Open-World HUD on Encounter!) */}
       {inBossArenaMode && (
         <BossArenaMode
           combat={hud.combat}
           speedKmh={hud.speedKmh}
+          ridingBike={hud.ridingBike}
           fusionBanner={hud.fusionBanner}
           onSwitchCharacter={() => engineRef.current?.switchCharacter()}
           onSelectElement={(el: ElementStanceId) => engineRef.current?.setElementStance(el)}
@@ -327,8 +396,10 @@ export default function App() {
           onTechSkill={() => engineRef.current?.triggerTechSkill()}
           onHeavyBreak={() => engineRef.current?.triggerHeavyBreak()}
           onDodgeParry={() => engineRef.current?.triggerDodgeParry()}
-          onToggleLockOn={() => engineRef.current?.toggleBossLockOn()}
+          onToggleLockOn={() => engineRef.current?.toggleEnemyLockOn()}
+          onCycleLockTarget={() => engineRef.current?.cycleEnemyLockTarget()}
           onFusionOverdrive={() => engineRef.current?.triggerFusionOverdrive()}
+          onTeamFinisher={() => engineRef.current?.triggerTeamFinisher()}
           onExitArena={() => engineRef.current?.exitBossArena()}
           onPause={() => engineRef.current?.setPaused(true)}
         />
@@ -337,24 +408,29 @@ export default function App() {
       {/* Standard Open-World Playing HUD (Hidden during Confined Boss Arena Mode) */}
       {isPlaying && !inBossArenaMode && (
         <>
-          {/* Top-Left Compact Region, Weather, Wave & Score Telemetry */}
+          {/* Top-Left Compact Region / Regional Sanctuary, Weather, Wave & Score Telemetry */}
           <header className="pointer-events-none fixed top-5 left-5 z-20 max-w-sm">
             <div
-              className={`inline-block rounded-lg bg-[#0e131c]/88 px-3.5 py-2 border ${
-                hud.inMyceliumRave ? 'border-[#c084fc]/35' : 'border-white/12'
-              }`}
+              className="inline-block rounded-lg bg-[#0e131c]/88 px-3.5 py-2 border border-white/12"
+              style={
+                hud.inMyceliumRave && hud.activeSanctuary
+                  ? { borderColor: `${hud.activeSanctuary.accentHex}75` }
+                  : undefined
+              }
             >
               <div className="flex items-baseline gap-3">
                 <h1 className="font-display text-base font-semibold tracking-wide text-[#f4f1ea] whitespace-nowrap">
-                  {hud.inMyceliumRave ? 'Underground Mycelium Rave' : currentCanon.name}
+                  {hud.inMyceliumRave && hud.activeSanctuary
+                    ? hud.activeSanctuary.name
+                    : currentCanon.name}
                 </h1>
                 <span className="font-mono-tabular text-[11px] text-[#e8b84b] whitespace-nowrap">
                   SCORE {hud.combat.totalScore.toLocaleString()}
                 </span>
               </div>
               <p className="text-[11px] text-[#c5c9d4] mt-0.5 whitespace-nowrap">
-                {hud.inMyceliumRave
-                  ? `Beneath The Citadel · 140 BPM Acid House${hud.isDancing ? ' · Dancing' : ''}`
+                {hud.inMyceliumRave && hud.activeSanctuary
+                  ? `${hud.activeSanctuary.subtitle}${hud.isDancing ? ' · Dancing with Squad' : ' · Squad Vibing'}`
                   : `${currentCanon.element} · ${currentCanon.pillar} · ${hud.weatherLabel}`}
               </p>
               {!hud.inMyceliumRave && hud.nearbyLandmark && (
@@ -374,17 +450,34 @@ export default function App() {
               )}
               {audioOn && (
                 <p
-                  className={`text-[10px] mt-0.5 whitespace-nowrap ${
-                    hud.inMyceliumRave ? 'text-[#d8b4fe]' : 'text-[#e8c170]'
-                  }`}
+                  className="text-[10px] mt-0.5 whitespace-nowrap"
+                  style={{
+                    color:
+                      hud.inMyceliumRave && hud.activeSanctuary
+                        ? hud.activeSanctuary.accentHex
+                        : '#e8c170',
+                  }}
                 >
-                  {hud.inMyceliumRave
-                    ? '♪ Subterranean Spore Acid · 140 BPM'
+                  {hud.inMyceliumRave && hud.activeSanctuary
+                    ? `♪ ${hud.activeSanctuary.musicLabel}`
                     : `♪ ${currentMusic.trackTitle}`}
                 </p>
               )}
             </div>
           </header>
+
+          {/* Left-Edge Collapsible Draft Story Mode Objective Tracker */}
+          <StoryObjectiveTracker
+            storyMode={hud.storyMode}
+            onTeleportWaypoint={() => engineRef.current?.teleportToStoryWaypoint()}
+            onOpenJournal={() => {
+              setAtlasOpen(false);
+              setMusicOpen(false);
+              setControlsOpen(false);
+              setSkillsOpen(false);
+              setStoryJournalOpen(true);
+            }}
+          />
 
           {/* Top-Center Live Season & Story State Switcher */}
           <nav
@@ -431,8 +524,43 @@ export default function App() {
             <button
               type="button"
               onClick={() => {
+                setAtlasOpen(false);
+                setMusicOpen(false);
+                setControlsOpen(false);
+                setStoryJournalOpen(false);
+                setSkillsOpen((v) => !v);
+              }}
+              className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-[#0e131c]/88 hover:bg-[#19202d] border border-white/12 text-xs font-medium text-[#f4f1ea] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Sparkles className="w-3.5 h-3.5 text-[#7eeeff]" />
+              Skills
+              {hud.progression.totalUnspentPoints > 0 && (
+                <span className="font-mono-tabular text-[10px] font-semibold text-[#7eeeff]">
+                  +{hud.progression.totalUnspentPoints}
+                </span>
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setAtlasOpen(false);
+                setMusicOpen(false);
+                setControlsOpen(false);
+                setSkillsOpen(false);
+                setStoryJournalOpen((v) => !v);
+              }}
+              className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-[#0e131c]/88 hover:bg-[#19202d] border border-white/12 text-xs font-medium text-[#f4f1ea] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <ScrollText className="w-3.5 h-3.5 text-[#e8c170]" />
+              Story
+            </button>
+            <button
+              type="button"
+              onClick={() => {
                 setControlsOpen(false);
                 setMusicOpen(false);
+                setSkillsOpen(false);
+                setStoryJournalOpen(false);
                 setAtlasOpen((v) => !v);
               }}
               className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-[#0e131c]/88 hover:bg-[#19202d] border border-white/12 text-xs font-medium text-[#f4f1ea] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
@@ -445,6 +573,8 @@ export default function App() {
               onClick={() => {
                 setAtlasOpen(false);
                 setControlsOpen(false);
+                setSkillsOpen(false);
+                setStoryJournalOpen(false);
                 setMusicOpen((v) => !v);
               }}
               className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-[#0e131c]/88 hover:bg-[#19202d] border border-white/12 text-xs font-medium text-[#f4f1ea] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
@@ -457,6 +587,8 @@ export default function App() {
               onClick={() => {
                 setAtlasOpen(false);
                 setMusicOpen(false);
+                setSkillsOpen(false);
+                setStoryJournalOpen(false);
                 setControlsOpen((v) => !v);
               }}
               className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-[#0e131c]/88 hover:bg-[#19202d] border border-white/12 text-xs font-medium text-[#f4f1ea] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
@@ -474,16 +606,28 @@ export default function App() {
             </button>
           </div>
 
-          {/* Top-Right Real-Time Circular Minimap with Clickable Story/Plot Location Markers */}
+          {/* Top-Right Real-Time Circular Minimap with Clickable Story & 3v3 Rival Crew Markers */}
           <CircularMinimap
             engine={engineInstance}
             onTeleport={handleTeleportRegion}
             onTeleportLocation={handleTeleportStoryLocation}
+            onTeleportRivalCrew={(crewId: string) => engineRef.current?.teleportToRivalCrew(crewId)}
           />
 
-          {/* Combat, Trick Combo & Dual-Character Switching HUD */}
+          {/* Right-Edge Patrolling Biker Gang & 3-Person Squad Proximity/Hostility Tracker */}
+          {!hud.inMyceliumRave && (
+            <RivalGangTracker
+              combat={hud.combat}
+              onTeleportRivalCrew={(crewId: string) => engineRef.current?.teleportToRivalCrew(crewId)}
+              onChallengeRival={(crewId: string) => engineRef.current?.engageNearbyRival(crewId)}
+            />
+          )}
+
+          {/* Combat, Trick Combo, Enemy Lock-On, Squad Sync & Dual-Character Switching HUD */}
           <CombatHud
             combat={hud.combat}
+            progression={hud.progression}
+            storyBanner={hud.storyMode.storyBanner}
             speedKmh={hud.speedKmh}
             ridingBike={hud.ridingBike}
             inMyceliumRave={hud.inMyceliumRave}
@@ -494,18 +638,22 @@ export default function App() {
             onPrimaryAttack={() => engineRef.current?.triggerPrimaryAttack()}
             onTechSkill={() => engineRef.current?.triggerTechSkill()}
             onFusionOverdrive={() => engineRef.current?.triggerFusionOverdrive()}
+            onTeamFinisher={() => engineRef.current?.triggerTeamFinisher()}
+            onToggleLockOn={() => engineRef.current?.toggleEnemyLockOn()}
+            onCycleLockTarget={() => engineRef.current?.cycleEnemyLockTarget()}
+            onChallengeRival={(crewId: string) => engineRef.current?.engageNearbyRival(crewId)}
           />
 
           {/* Proximity-Triggered Region NPC Lore Dialog Box */}
           <NpcDialogBox
             dialog={hud.npcDialog}
             dockOpen={dockOpen}
-            hasPortalPrompt={hud.nearPortal !== null}
+            hasPortalPrompt={hud.nearSanctuaryPortal !== null || hud.nearPortal !== null}
             onDismiss={() => engineRef.current?.dismissNpcDialog()}
           />
 
-          {/* Contextual Underground Mycelium Rave Entrance / Exit Prompt */}
-          {hud.nearPortal && (
+          {/* Contextual Regional Underground Sanctuary Entrance / Exit Prompt (All 6 Regions!) */}
+          {hud.nearSanctuaryPortal && (
             <div
               className={`fixed left-1/2 -translate-x-1/2 z-20 transition-all duration-200 ${
                 dockOpen ? 'bottom-[142px]' : 'bottom-[54px]'
@@ -514,21 +662,26 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => engineRef.current?.triggerPortalAction()}
-                className={`inline-flex items-center gap-2.5 h-10 px-4 rounded-lg bg-[#0e131c]/94 hover:bg-[#1a152b] border text-xs font-medium text-[#f4f1ea] shadow-2xl transition-colors whitespace-nowrap cursor-pointer ${
-                  hud.nearPortal === 'enter-rave'
-                    ? 'border-[#c084fc]/60'
-                    : 'border-[#e8c170]/60'
-                }`}
+                className="inline-flex items-center gap-2.5 h-10 px-4 rounded-lg bg-[#0e131c]/94 hover:bg-[#1a1d2e] border text-xs font-medium text-[#f4f1ea] shadow-2xl transition-colors whitespace-nowrap cursor-pointer"
+                style={{
+                  borderColor:
+                    hud.nearSanctuaryPortal.kind === 'enter'
+                      ? `${hud.nearSanctuaryPortal.accentHex}99`
+                      : 'rgba(232,193,112,0.65)',
+                }}
               >
-                {hud.nearPortal === 'enter-rave' ? (
-                  <ArrowDownToLine className="w-4 h-4 text-[#d8b4fe]" />
+                {hud.nearSanctuaryPortal.kind === 'enter' ? (
+                  <ArrowDownToLine
+                    className="w-4 h-4 shrink-0"
+                    style={{ color: hud.nearSanctuaryPortal.accentHex }}
+                  />
                 ) : (
-                  <ArrowUpFromLine className="w-4 h-4 text-[#e8c170]" />
+                  <ArrowUpFromLine className="w-4 h-4 text-[#e8c170] shrink-0" />
                 )}
                 <span>
-                  {hud.nearPortal === 'enter-rave'
-                    ? 'Enter Underground Mycelium Rave'
-                    : 'Return to The Citadel Surface'}
+                  {hud.nearSanctuaryPortal.kind === 'enter'
+                    ? `Enter ${hud.nearSanctuaryPortal.name} (with Squad)`
+                    : 'Return to Surface'}
                 </span>
                 <span className="font-mono-tabular text-[11px] text-[#a5abb8]">(G)</span>
               </button>
@@ -612,11 +765,11 @@ export default function App() {
                       </button>
                       <button
                         type="button"
-                        onClick={() => engineRef.current?.exitMyceliumRave(true)}
+                        onClick={() => engineRef.current?.exitSanctuary(true)}
                         className="inline-flex items-center gap-1.5 h-8 px-3 rounded-md border bg-[#181f2c] hover:bg-[#232c3d] border-white/12 text-xs font-medium text-[#f4f1ea] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                       >
                         <ArrowUpFromLine className="w-3.5 h-3.5 text-[#e8c170]" />
-                        Exit Cavern (G)
+                        Exit Sanctuary (G)
                       </button>
                     </>
                   ) : (
@@ -740,6 +893,24 @@ export default function App() {
           <ControlsPopover
             open={controlsOpen}
             onClose={() => setControlsOpen(false)}
+          />
+          <SkillTreeDrawer
+            open={skillsOpen}
+            onClose={() => setSkillsOpen(false)}
+            progression={hud.progression}
+            activeCharacter={hud.combat.activeCharacter}
+            onUnlockSkill={(skillId: string) => engineRef.current?.unlockSkill(skillId)}
+            onRespecUnit={(unitId: ProgressionUnitId) => engineRef.current?.respecUnit(unitId)}
+          />
+          <StoryJournalDrawer
+            open={storyJournalOpen}
+            onClose={() => setStoryJournalOpen(false)}
+            storyMode={hud.storyMode}
+            onSetActive={(on: boolean) => engineRef.current?.setStoryModeActive(on)}
+            onSelectChapter={(idx: number) => engineRef.current?.selectStoryChapter(idx)}
+            onResetCampaign={() => engineRef.current?.resetStoryCampaign()}
+            onCompleteChapter={() => engineRef.current?.completeStoryChapterNow()}
+            onTeleportWaypoint={() => engineRef.current?.teleportToStoryWaypoint()}
           />
         </>
       )}

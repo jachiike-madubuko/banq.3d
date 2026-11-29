@@ -282,6 +282,17 @@ export const STORY_LOCATIONS: StoryLocationPin[] = [
     yaw: 0,
     pitch: -0.06,
   },
+  {
+    id: 'colosseum-resonance-vault',
+    regionId: 'colosseum',
+    name: 'Under-Arena Resonance Vault',
+    subtitle: 'Subterranean Fifth-Door sound lounge beneath the Grand Arena',
+    seasonTag: 'Secret',
+    x: 48,
+    z: -58,
+    yaw: -Math.PI * 0.75,
+    pitch: -0.06,
+  },
 
   // --- FIRE NATION ---
   {
@@ -341,6 +352,17 @@ export const STORY_LOCATIONS: StoryLocationPin[] = [
     pitch: -0.05,
     walkInInterior: true,
   },
+  {
+    id: 'fire-caldera-forge',
+    regionId: 'hive',
+    name: 'Caldera Sub-Bass Forge',
+    subtitle: 'Subterranean magma-synth rave cavern beneath The Hive',
+    seasonTag: 'Secret',
+    x: 1048,
+    z: 1078,
+    yaw: -Math.PI * 0.25,
+    pitch: -0.06,
+  },
 
   // --- WATER NATION ---
   {
@@ -388,6 +410,17 @@ export const STORY_LOCATIONS: StoryLocationPin[] = [
     yaw: Math.PI * 0.5,
     pitch: -0.05,
     walkInInterior: true,
+  },
+  {
+    id: 'water-abyssal-club',
+    regionId: 'collective',
+    name: 'Abyssal Hydro Club',
+    subtitle: 'Subterranean nanite-reef club beneath the Swarm Nexus',
+    seasonTag: 'Secret',
+    x: -1028,
+    z: 1080,
+    yaw: Math.PI * 0.25,
+    pitch: -0.06,
   },
 
   // --- AIR NATION ---
@@ -448,6 +481,17 @@ export const STORY_LOCATIONS: StoryLocationPin[] = [
     z: -1236,
     yaw: 0,
     pitch: -0.05,
+  },
+  {
+    id: 'air-cloudline-vault',
+    regionId: 'air',
+    name: 'Cloudline Frequency Vault',
+    subtitle: 'Hidden subterranean quantum-chime chamber inside Air Dominion',
+    seasonTag: 'Secret',
+    x: -1078,
+    z: -1030,
+    yaw: Math.PI * 0.75,
+    pitch: -0.06,
   },
 
   // --- EARTH NATION ---
@@ -510,6 +554,17 @@ export const STORY_LOCATIONS: StoryLocationPin[] = [
     z: SEAM_ISLAND_CENTER[1] + 58,
     yaw: 0,
     pitch: -0.1,
+  },
+  {
+    id: 'seam-genesis-chamber',
+    regionId: 'seam',
+    name: 'Atomic Genesis Sound Chamber',
+    subtitle: 'Subterranean binding-energy chamber beneath Genesis Seam Island',
+    seasonTag: 'Secret',
+    x: SEAM_ISLAND_CENTER[0] + 26,
+    z: SEAM_ISLAND_CENTER[1] + 30,
+    yaw: -Math.PI * 0.25,
+    pitch: -0.06,
   },
 ];
 

@@ -2,11 +2,22 @@ import * as THREE from 'three';
 import { applyPainterlyUplift, createContactShadow, PainterlyUniforms } from './painterly';
 import { ProceduralTextures } from './textures';
 
+export interface HoverBikeOptions {
+  hullHex?: string;
+  chassisHex?: string;
+  trimHex?: string;
+  accentHex?: string;
+  includeLight?: boolean;
+  castShadows?: boolean;
+  scale?: number;
+}
+
 /**
  * Composite 11-Part BANQ Hover Bike
  * Built with distinct silhouette scales: sleek ivory-slate fuselage, twin cantilevered
  * front aero-forks, sculpted saddle & handlebars, holographic wind-visor, underside
  * grav-repulsor rings, and dynamic flaring twin rear ion thruster plumes.
+ * Supports nation-tinted squadmate bikes and dark-chrome rival biker gang bikes at 60 FPS.
  */
 export class HoverBikeMesh {
   public readonly root = new THREE.Group();
@@ -17,17 +28,28 @@ export class HoverBikeMesh {
   private readonly rearRepulsor: THREE.Mesh;
   private readonly leftPlume: THREE.Mesh;
   private readonly rightPlume: THREE.Mesh;
-  private readonly thrusterLight: THREE.PointLight;
+  private readonly thrusterLight: THREE.PointLight | null;
   private readonly contactShadow: THREE.Mesh;
 
-  constructor(textures: ProceduralTextures, painterly: PainterlyUniforms) {
+  constructor(
+    textures: ProceduralTextures,
+    painterly: PainterlyUniforms,
+    options?: HoverBikeOptions,
+  ) {
     this.root.name = 'BanqHoverBike';
     this.root.add(this.bodyPivot);
+
+    const hullHex = options?.hullHex ?? '#ebe6dc';
+    const chassisHex = options?.chassisHex ?? '#283140';
+    const trimHex = options?.trimHex ?? '#e0ae4e';
+    const accentHex = options?.accentHex ?? '#38bdf8';
+    const castShadows = options?.castShadows ?? true;
+    const includeLight = options?.includeLight ?? true;
 
     // Contrasting studio PBR + painterly materials
     const hullMat = applyPainterlyUplift(
       new THREE.MeshStandardMaterial({
-        color: '#ebe6dc',
+        color: hullHex,
         roughness: 0.28,
         metalness: 0.35,
       }),
@@ -36,7 +58,7 @@ export class HoverBikeMesh {
 
     const chassisMat = applyPainterlyUplift(
       new THREE.MeshStandardMaterial({
-        color: '#283140',
+        color: chassisHex,
         roughness: 0.56,
         metalness: 0.58,
       }),
@@ -45,7 +67,7 @@ export class HoverBikeMesh {
 
     const goldTrimMat = applyPainterlyUplift(
       new THREE.MeshStandardMaterial({
-        color: '#e0ae4e',
+        color: trimHex,
         roughness: 0.2,
         metalness: 0.88,
       }),
@@ -62,27 +84,27 @@ export class HoverBikeMesh {
     );
 
     const visorMat = new THREE.MeshStandardMaterial({
-      color: '#9ee6ff',
-      emissive: '#38bdf8',
-      emissiveIntensity: 0.85,
+      color: accentHex,
+      emissive: accentHex,
+      emissiveIntensity: 0.9,
       roughness: 0.12,
       metalness: 0.2,
       transparent: true,
-      opacity: 0.78,
+      opacity: 0.82,
     });
 
     const repulsorMat = new THREE.MeshStandardMaterial({
-      color: '#a8f8ff',
-      emissive: '#2ec4b6',
+      color: accentHex,
+      emissive: accentHex,
       emissiveIntensity: 2.1,
       roughness: 0.1,
       metalness: 0.1,
     });
 
     const plumeMat = new THREE.MeshBasicMaterial({
-      color: '#7eeeff',
+      color: options?.accentHex ?? '#7eeeff',
       transparent: true,
-      opacity: 0.72,
+      opacity: 0.74,
       blending: THREE.AdditiveBlending,
       depthWrite: false,
     });
@@ -91,14 +113,14 @@ export class HoverBikeMesh {
     // 1. Primary dark structural spine keel
     const spine = new THREE.Mesh(new THREE.BoxGeometry(0.68, 0.42, 3.25), chassisMat);
     spine.position.set(0, 0.82, 0.08);
-    spine.castShadow = true;
+    spine.castShadow = castShadows;
     this.bodyPivot.add(spine);
 
-    // 2. Sculpted upper ivory-slate aerodynamic fairing cowling
+    // 2. Sculpted upper aerodynamic fairing cowling
     const fairing = new THREE.Mesh(new THREE.BoxGeometry(0.92, 0.46, 1.55), hullMat);
     fairing.position.set(0, 1.08, -0.58);
     fairing.rotation.x = 0.12;
-    fairing.castShadow = true;
+    fairing.castShadow = castShadows;
     this.bodyPivot.add(fairing);
 
     // 3 & 4. Twin cantilevered front aero-intake forks
@@ -106,12 +128,12 @@ export class HoverBikeMesh {
     const leftFork = new THREE.Mesh(forkGeo, hullMat);
     leftFork.position.set(-0.46, 0.86, -1.35);
     leftFork.rotation.y = 0.06;
-    leftFork.castShadow = true;
+    leftFork.castShadow = castShadows;
 
     const rightFork = new THREE.Mesh(forkGeo, hullMat);
     rightFork.position.set(0.46, 0.86, -1.35);
     rightFork.rotation.y = -0.06;
-    rightFork.castShadow = true;
+    rightFork.castShadow = castShadows;
     this.bodyPivot.add(leftFork, rightFork);
 
     // 5. Gilded front nose trim & headlight bar
@@ -135,14 +157,14 @@ export class HoverBikeMesh {
     // 7. Sculpted leather saddle + rear tail cowl
     const saddle = new THREE.Mesh(new THREE.BoxGeometry(0.64, 0.24, 1.1), saddleMat);
     saddle.position.set(0, 1.1, 0.46);
-    saddle.castShadow = true;
+    saddle.castShadow = castShadows;
     const tailCowl = new THREE.Mesh(new THREE.BoxGeometry(0.74, 0.34, 0.82), hullMat);
     tailCowl.position.set(0, 1.16, 1.28);
     tailCowl.rotation.x = -0.14;
-    tailCowl.castShadow = true;
+    tailCowl.castShadow = castShadows;
     this.bodyPivot.add(saddle, tailCowl);
 
-    // 8. Twin gilded side stabilizer winglets
+    // 8. Twin side stabilizer winglets
     const wingGeo = new THREE.BoxGeometry(0.55, 0.08, 1.05);
     const leftWing = new THREE.Mesh(wingGeo, goldTrimMat);
     leftWing.position.set(-0.68, 0.92, 0.72);
@@ -181,9 +203,13 @@ export class HoverBikeMesh {
     this.rightPlume.position.set(0.26, 0.92, 1.9);
     this.bodyPivot.add(this.leftPlume, this.rightPlume);
 
-    this.thrusterLight = new THREE.PointLight('#5de6ff', 7, 16, 1.8);
-    this.thrusterLight.position.set(0, 0.8, 2.2);
-    this.bodyPivot.add(this.thrusterLight);
+    if (includeLight) {
+      this.thrusterLight = new THREE.PointLight(accentHex, 7, 16, 1.8);
+      this.thrusterLight.position.set(0, 0.8, 2.2);
+      this.bodyPivot.add(this.thrusterLight);
+    } else {
+      this.thrusterLight = null;
+    }
 
     // Rider seat anchor
     this.seatAnchor.position.set(0, 0.72, 0.36);
@@ -192,6 +218,10 @@ export class HoverBikeMesh {
     // Ground contact shadow (fades gently when flying high)
     this.contactShadow = createContactShadow(2.15, textures.contactShadow, 0.45);
     this.root.add(this.contactShadow);
+
+    if (options?.scale && options.scale !== 1) {
+      this.root.scale.setScalar(options.scale);
+    }
   }
 
   public updateVisuals(
@@ -211,7 +241,9 @@ export class HoverBikeMesh {
     const plumeScaleXY = boosting ? 1.28 : 0.85 + speedRatio * 0.35;
     this.leftPlume.scale.set(plumeScaleXY, plumeScaleXY, plumeScaleZ);
     this.rightPlume.scale.set(plumeScaleXY, plumeScaleXY, plumeScaleZ);
-    this.thrusterLight.intensity = mounted ? 6 + speedRatio * 10 + (boosting ? 14 : 0) : 3.5;
+    if (this.thrusterLight) {
+      this.thrusterLight.intensity = mounted ? 6 + speedRatio * 10 + (boosting ? 14 : 0) : 3.5;
+    }
 
     // Spin underside repulsors gently
     this.frontRepulsor.rotation.z = elapsed * (2.5 + speedRatio * 5);

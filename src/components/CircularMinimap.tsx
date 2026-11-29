@@ -14,6 +14,7 @@ interface CircularMinimapProps {
   engine: BanqWorldEngine | null;
   onTeleport: (region: RegionId) => void;
   onTeleportLocation?: (locationId: string) => void;
+  onTeleportRivalCrew?: (crewId: string) => void;
 }
 
 type RadarMode = 'world' | 'local';
@@ -142,12 +143,21 @@ function drawLandmarkGlyph(
 
 type HoverTarget =
   | { kind: 'region'; id: RegionId }
-  | { kind: 'story'; id: string; name: string };
+  | { kind: 'story'; id: string; name: string }
+  | {
+      kind: 'rival';
+      id: string;
+      name: string;
+      tierLabel: string;
+      crewKind: 'biker_gang' | 'urban_squad';
+      defeated: boolean;
+    };
 
 export function CircularMinimap({
   engine,
   onTeleport,
   onTeleportLocation,
+  onTeleportRivalCrew,
 }: CircularMinimapProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const poseRef = useRef<MinimapPose>({
@@ -159,6 +169,7 @@ export function CircularMinimap({
     ridingBike: false,
     region: 'colosseum',
     inMyceliumRave: false,
+    rivalCrews: [],
   });
   const modeRef = useRef<RadarMode>('world');
   const hoveredRef = useRef<HoverTarget | null>(null);
@@ -392,6 +403,61 @@ export function CircularMinimap({
           });
         }
       }
+
+      // 8 Scattered 3v3 Rival Biker Gang & Urban Squad Markers (clickable to fast-travel!)
+      const tierNames = ['', 'TIER I', 'TIER II', 'TIER III', 'TIER IV'] as const;
+      for (const crew of pose.rivalCrews ?? []) {
+        const pt = worldToScreen(crew.x, crew.z);
+        if (Math.hypot(pt.sx - HALF, pt.sy - HALF) > INNER_RADIUS - 4) continue;
+        const isRivalHover = hovered?.kind === 'rival' && hovered.id === crew.id;
+        const sz = isRivalHover ? 5.2 : crew.active ? 4.8 : radarMode === 'local' ? 4.0 : 3.2;
+
+        ctx.save();
+        ctx.translate(pt.sx, pt.sy);
+        if (!crew.defeated && (isRivalHover || crew.active)) {
+          ctx.beginPath();
+          ctx.arc(0, 0, sz + 3.2, 0, Math.PI * 2);
+          ctx.fillStyle = `${crew.accentHex}44`;
+          ctx.fill();
+        }
+        ctx.fillStyle = crew.defeated ? '#475569' : crew.accentHex;
+        ctx.strokeStyle = isRivalHover ? '#ffffff' : '#0e1117';
+        ctx.lineWidth = 1.2;
+
+        ctx.beginPath();
+        if (crew.kind === 'biker_gang') {
+          // Sharp twin-wing speed diamond for Highway Biker Gangs
+          ctx.moveTo(0, -sz * 1.25);
+          ctx.lineTo(sz * 1.15, 0);
+          ctx.lineTo(0, sz * 1.25);
+          ctx.lineTo(-sz * 1.15, 0);
+          ctx.closePath();
+        } else {
+          // Triad chevron triangle for 3-Person Urban Rival Squads
+          ctx.moveTo(0, -sz * 1.15);
+          ctx.lineTo(sz * 1.05, sz * 0.95);
+          ctx.lineTo(-sz * 1.05, sz * 0.95);
+          ctx.closePath();
+        }
+        ctx.fill();
+        ctx.stroke();
+        ctx.restore();
+
+        hits.push({
+          target: {
+            kind: 'rival',
+            id: crew.id,
+            name: crew.name,
+            tierLabel: tierNames[crew.tier] ?? `TIER ${crew.tier}`,
+            crewKind: crew.kind,
+            defeated: crew.defeated,
+          },
+          sx: pt.sx,
+          sy: pt.sy,
+          radius: 9,
+        });
+      }
+
       landmarkHitTargetsRef.current = hits;
 
       // Subtle secret Mycelium Rave entrance marker tucked in Earth Nation · The Citadel
@@ -578,6 +644,8 @@ export function CircularMinimap({
     if (!hit) return;
     if (hit.kind === 'region') {
       onTeleport(hit.id);
+    } else if (hit.kind === 'rival') {
+      onTeleportRivalCrew?.(hit.id);
     } else {
       onTeleportLocation?.(hit.id);
     }
@@ -586,7 +654,11 @@ export function CircularMinimap({
   const hoverLabel = hoveredTarget
     ? hoveredTarget.kind === 'region'
       ? `Travel · ${BANQ_REGIONS[hoveredTarget.id].name.replace('Neutral Center · ', '')}`
-      : `Plot · ${hoveredTarget.name}`
+      : hoveredTarget.kind === 'rival'
+        ? hoveredTarget.defeated
+          ? `Cleared · ${hoveredTarget.name}`
+          : `3v3 ${hoveredTarget.tierLabel} · ${hoveredTarget.name}`
+        : `Plot · ${hoveredTarget.name}`
     : nearestReadout;
 
   return (

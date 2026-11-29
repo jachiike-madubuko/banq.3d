@@ -36,16 +36,31 @@ export interface PlayerTraversalSync {
   wallColor: string;
   wallNormal: THREE.Vector3;
   wallTangent: THREE.Vector3;
+  // Hover Bike squadron formation & aerial trick sync
+  ridingBike: boolean;
+  bikePos: THREE.Vector3;
+  bikeYaw: number;
+  bikeVel: THREE.Vector3;
+  bikeBank: number;
+  bikePitch: number;
+  bikeBoosting: boolean;
+  bikeTrickTimer: number;
+  bikeTrickDuration: number;
+  bikeTrickStyle: FlipStyle;
+  bikeTrickTurns: number;
+  bikeTrickDir: number;
 }
 
 export interface PlayerActionCallbacks {
   onStateChange?: () => void;
   onInteract?: () => void;
   onPrimaryAttack?: (isAirborne: boolean) => void;
+  onHoverBikeFire?: () => void;
   onTechSkill?: () => void;
   onHeavyBreak?: (isAirborne: boolean) => void;
   onDodgeParry?: () => void;
   onToggleLockOn?: () => void;
+  onCycleLockTarget?: () => void;
   onFusionOverdrive?: () => void;
   onCharacterSwitch?: (next: CharacterId) => void;
   onElementSwitch?: (next: ElementStanceId) => void;
@@ -190,6 +205,12 @@ export class WorldPlayer {
   public ridingBike = false;
   public inMyceliumRave = false;
   public isDancing = false;
+  public readonly cavernCenter = new THREE.Vector3(
+    MYCELIUM_CAVERN_CENTER.x,
+    MYCELIUM_CAVERN_CENTER.y,
+    MYCELIUM_CAVERN_CENTER.z,
+  );
+  public cavernRadius = MYCELIUM_CAVERN_RADIUS;
   public readonly bikePos = new THREE.Vector3(4.5, 4.0, 24);
   public bikeYaw = 0;
   public readonly bikeVel = new THREE.Vector3();
@@ -263,7 +284,11 @@ export class WorldPlayer {
   public shieldTimer = 0;
   public invulnTimer = 0;
   public railBoostTimer = 0;
+  // Confined Boss / 3v3 Rival Arena confinement & Lock-On
   public arenaConfineRadius = 0;
+  public readonly arenaConfineCenter = new THREE.Vector3(0, 0, 0);
+  public arenaAllowsBike = false;
+  private bikeBoostingLive = false;
   public bossLockTarget: THREE.Vector3 | null = null;
 
   // Free-cam & smooth camera state
@@ -433,6 +458,18 @@ export class WorldPlayer {
       wallColor: this.wallColor,
       wallNormal: this.wallNormal,
       wallTangent: this.wallTangent,
+      ridingBike: this.ridingBike,
+      bikePos: this.bikePos,
+      bikeYaw: this.bikeYaw,
+      bikeVel: this.bikeVel,
+      bikeBank: this.bikeBank,
+      bikePitch: this.bikePitch,
+      bikeBoosting: this.bikeBoostingLive,
+      bikeTrickTimer: this.bikeTrickTimer,
+      bikeTrickDuration: this.bikeTrickDuration,
+      bikeTrickStyle: this.bikeTrickStyle,
+      bikeTrickTurns: this.bikeTrickTurns,
+      bikeTrickDir: this.bikeTrickDir,
     };
   }
 
@@ -563,7 +600,7 @@ export class WorldPlayer {
     if (e.repeat) return;
 
     if (code === 'KeyV') this.toggleCameraMode();
-    if (code === 'KeyF' && this.arenaConfineRadius <= 0) this.toggleHoverBike();
+    if (code === 'KeyF' && (this.arenaConfineRadius <= 0 || this.arenaAllowsBike)) this.toggleHoverBike();
     if (code === 'KeyG') this.cb.onInteract?.();
     if (code === 'KeyB') {
       if (this.inMyceliumRave) this.toggleDanceMode();
@@ -572,9 +609,15 @@ export class WorldPlayer {
     if (code === 'KeyX' && !this.ridingBike && this.cameraMode === 'third-person') {
       this.triggerDodgeDash();
     }
-    if (code === 'Tab' && this.arenaConfineRadius > 0) {
+    if (code === 'Tab') {
       e.preventDefault();
       this.cb.onToggleLockOn?.();
+    }
+    if (code === 'KeyL') {
+      this.cb.onToggleLockOn?.();
+    }
+    if (code === 'KeyO') {
+      this.cb.onCycleLockTarget?.();
     }
     if (code === 'KeyC' && !this.ridingBike && this.cameraMode === 'third-person') {
       this.switchCharacter();
@@ -582,8 +625,9 @@ export class WorldPlayer {
     if (code === 'KeyQ' && !this.ridingBike && this.cameraMode === 'third-person') {
       this.toggleElementStance();
     }
-    if (code === 'KeyJ' && !this.ridingBike && this.cameraMode === 'third-person') {
-      this.triggerPrimaryAttack();
+    if (code === 'KeyJ' && this.cameraMode === 'third-person') {
+      if (this.ridingBike) this.cb.onHoverBikeFire?.();
+      else this.triggerPrimaryAttack();
     }
     if (code === 'KeyK' && !this.ridingBike && this.cameraMode === 'third-person') {
       this.triggerTechSkill();
@@ -659,8 +703,12 @@ export class WorldPlayer {
   };
 
   private readonly handlePointerUp = (e: PointerEvent) => {
-    if (this.dragging && this.inputEnabled && this.pointerMovedDist < 9 && !this.ridingBike && this.cameraMode === 'third-person') {
-      if (this.pointerDownButton === 0 && e.button === 0) {
+    if (this.dragging && this.inputEnabled && this.pointerMovedDist < 9 && this.cameraMode === 'third-person') {
+      if (this.ridingBike) {
+        if (this.pointerDownButton === 0 && e.button === 0) {
+          this.cb.onHoverBikeFire?.();
+        }
+      } else if (this.pointerDownButton === 0 && e.button === 0) {
         this.triggerPrimaryAttack();
       } else if (this.pointerDownButton === 2 && e.button === 2) {
         this.triggerTechSkill();
@@ -696,6 +744,11 @@ export class WorldPlayer {
 
   public triggerPrimaryAttack(): void {
     if (this.ridingBike || this.isDancing) return;
+    if (this.bossLockTarget) {
+      const ldx = this.bossLockTarget.x - this.position.x;
+      const ldz = this.bossLockTarget.z - this.position.z;
+      if (Math.hypot(ldx, ldz) > 0.6) this.avatarYaw = Math.atan2(-ldx, -ldz);
+    }
     this.attackAnimTimer = 0.24;
     const isAir = !this.onGround && this.grindingRailIdx < 0 && !this.wallRiding;
     // Slight forward combat lunge
@@ -713,12 +766,22 @@ export class WorldPlayer {
 
   public triggerTechSkill(): void {
     if (this.ridingBike || this.isDancing) return;
+    if (this.bossLockTarget) {
+      const ldx = this.bossLockTarget.x - this.position.x;
+      const ldz = this.bossLockTarget.z - this.position.z;
+      if (Math.hypot(ldx, ldz) > 0.6) this.avatarYaw = Math.atan2(-ldx, -ldz);
+    }
     this.attackAnimTimer = 0.32;
     this.cb.onTechSkill?.();
   }
 
   public triggerHeavyBreak(): void {
     if (this.ridingBike || this.isDancing) return;
+    if (this.bossLockTarget) {
+      const ldx = this.bossLockTarget.x - this.position.x;
+      const ldz = this.bossLockTarget.z - this.position.z;
+      if (Math.hypot(ldx, ldz) > 0.6) this.avatarYaw = Math.atan2(-ldx, -ldz);
+    }
     this.attackAnimTimer = 0.36;
     const isAir = !this.onGround && this.grindingRailIdx < 0 && !this.wallRiding;
     const fwdX = -Math.sin(this.avatarYaw);
@@ -833,11 +896,23 @@ export class WorldPlayer {
     yaw: number,
     pitch: number,
     camera?: THREE.PerspectiveCamera,
+    center?: { x: number; y: number; z: number },
+    radius?: number,
   ): void {
     if (this.ridingBike) this.setRidingBike(false);
     this.grindingRailIdx = -1;
     this.wallRiding = false;
     this.inMyceliumRave = true;
+    if (center) {
+      this.cavernCenter.set(center.x, center.y, center.z);
+    } else {
+      this.cavernCenter.set(
+        MYCELIUM_CAVERN_CENTER.x,
+        MYCELIUM_CAVERN_CENTER.y,
+        MYCELIUM_CAVERN_CENTER.z,
+      );
+    }
+    this.cavernRadius = radius ?? MYCELIUM_CAVERN_RADIUS;
     this.transition.active = false;
     this.position.set(x, y, z);
     this.velocity.set(0, 0, 0);
@@ -924,8 +999,8 @@ export class WorldPlayer {
 
   private getSurfaceOrCavernFloorY(x: number, z: number): number {
     if (this.inMyceliumRave) {
-      const distToStage = Math.hypot(x - MYCELIUM_CAVERN_CENTER.x, z - MYCELIUM_CAVERN_CENTER.z);
-      return MYCELIUM_CAVERN_CENTER.y + (distToStage < 12.2 ? 1.4 : 0);
+      const distToStage = Math.hypot(x - this.cavernCenter.x, z - this.cavernCenter.z);
+      return this.cavernCenter.y + (distToStage < 12.2 ? 1.4 : 0);
     }
     return Math.max(groundHeightAt(x, z), WATER_LEVEL + 0.12);
   }
@@ -1394,24 +1469,31 @@ export class WorldPlayer {
 
       // Perimeter & Architectural Colliders
       if (this.inMyceliumRave) {
-        const dx = this.position.x - MYCELIUM_CAVERN_CENTER.x;
-        const dz = this.position.z - MYCELIUM_CAVERN_CENTER.z;
+        const dx = this.position.x - this.cavernCenter.x;
+        const dz = this.position.z - this.cavernCenter.z;
         const rCav = Math.hypot(dx, dz);
-        if (rCav > MYCELIUM_CAVERN_RADIUS - 5) {
-          const s = (MYCELIUM_CAVERN_RADIUS - 5) / rCav;
-          this.position.x = MYCELIUM_CAVERN_CENTER.x + dx * s;
-          this.position.z = MYCELIUM_CAVERN_CENTER.z + dz * s;
+        if (rCav > this.cavernRadius - 5) {
+          const s = (this.cavernRadius - 5) / rCav;
+          this.position.x = this.cavernCenter.x + dx * s;
+          this.position.z = this.cavernCenter.z + dz * s;
         }
       } else {
-        const distFromCenter = Math.hypot(this.position.x, this.position.z);
-        if (this.arenaConfineRadius > 0 && distFromCenter > this.arenaConfineRadius) {
-          const scale = this.arenaConfineRadius / distFromCenter;
-          this.position.x *= scale;
-          this.position.z *= scale;
-        } else if (distFromCenter > WORLD_PLAYABLE_RADIUS) {
-          const scale = WORLD_PLAYABLE_RADIUS / distFromCenter;
-          this.position.x *= scale;
-          this.position.z *= scale;
+        if (this.arenaConfineRadius > 0) {
+          const adx = this.position.x - this.arenaConfineCenter.x;
+          const adz = this.position.z - this.arenaConfineCenter.z;
+          const distFromArena = Math.hypot(adx, adz);
+          if (distFromArena > this.arenaConfineRadius) {
+            const scale = this.arenaConfineRadius / distFromArena;
+            this.position.x = this.arenaConfineCenter.x + adx * scale;
+            this.position.z = this.arenaConfineCenter.z + adz * scale;
+          }
+        } else {
+          const distFromCenter = Math.hypot(this.position.x, this.position.z);
+          if (distFromCenter > WORLD_PLAYABLE_RADIUS) {
+            const scale = WORLD_PLAYABLE_RADIUS / distFromCenter;
+            this.position.x *= scale;
+            this.position.z *= scale;
+          }
         }
         colliders.resolvePosition(this.position, 0.85);
       }
@@ -1701,11 +1783,22 @@ export class WorldPlayer {
     this.bikeVel.y = THREE.MathUtils.damp(this.bikeVel.y, moveU * verticalSpeed, moveU !== 0 ? 6.8 : 5.4, safeDt);
     this.bikePos.addScaledVector(this.bikeVel, safeDt);
 
-    const distFromCenter = Math.hypot(this.bikePos.x, this.bikePos.z);
-    if (distFromCenter > WORLD_PLAYABLE_RADIUS) {
-      const s = WORLD_PLAYABLE_RADIUS / distFromCenter;
-      this.bikePos.x *= s;
-      this.bikePos.z *= s;
+    if (this.arenaConfineRadius > 0 && this.arenaAllowsBike) {
+      const bdx = this.bikePos.x - this.arenaConfineCenter.x;
+      const bdz = this.bikePos.z - this.arenaConfineCenter.z;
+      const bDist = Math.hypot(bdx, bdz);
+      if (bDist > this.arenaConfineRadius + 4) {
+        const s = (this.arenaConfineRadius + 4) / bDist;
+        this.bikePos.x = this.arenaConfineCenter.x + bdx * s;
+        this.bikePos.z = this.arenaConfineCenter.z + bdz * s;
+      }
+    } else {
+      const distFromCenter = Math.hypot(this.bikePos.x, this.bikePos.z);
+      if (distFromCenter > WORLD_PLAYABLE_RADIUS) {
+        const s = WORLD_PLAYABLE_RADIUS / distFromCenter;
+        this.bikePos.x *= s;
+        this.bikePos.z *= s;
+      }
     }
     colliders.resolvePosition(this.bikePos, 1.35);
 
@@ -1793,10 +1886,12 @@ export class WorldPlayer {
       trickYaw,
       this.bikeBank + trickRoll,
     );
+    this.bikeBoostingLive =
+      (sprint && (horizSpeed > 12 || Math.abs(this.bikeVel.y) > 4)) || this.bikeTrickTimer > 0;
     this.hoverBike.updateVisuals(
       elapsed,
       speedRatio,
-      (sprint && (horizSpeed > 12 || Math.abs(this.bikeVel.y) > 4)) || this.bikeTrickTimer > 0,
+      this.bikeBoostingLive,
       altitudeRaw,
       true,
     );
@@ -1815,6 +1910,16 @@ export class WorldPlayer {
       camera.updateProjectionMatrix();
     }
 
+    if (this.bossLockTarget && !this.dragging) {
+      const ldx = this.bossLockTarget.x - this.bikePos.x;
+      const ldz = this.bossLockTarget.z - this.bikePos.z;
+      if (Math.hypot(ldx, ldz) > 3.2) {
+        const lockYaw = Math.atan2(-ldx, -ldz);
+        const diff = Math.atan2(Math.sin(lockYaw - this.yaw), Math.cos(lockYaw - this.yaw));
+        this.yaw += diff * (1 - Math.exp(-4.2 * safeDt));
+      }
+    }
+
     const desiredDist = this.targetCameraDistance + 3.2 + (sprint && horizSpeed > 28 ? 3.4 : 0);
     this.cameraDistance = THREE.MathUtils.damp(this.cameraDistance, desiredDist, 6.5, safeDt);
     const horiz = Math.cos(this.pitch) * this.cameraDistance;
@@ -1828,7 +1933,15 @@ export class WorldPlayer {
     if (_desiredCamPos.y < camFloor) _desiredCamPos.y = camFloor;
     const camAlpha = 1 - Math.exp(-9.0 * safeDt);
     this.smoothCamPos.lerp(_desiredCamPos, camAlpha);
-    _camTarget.set(this.bikePos.x, this.bikePos.y + 2.2, this.bikePos.z);
+    if (this.bossLockTarget) {
+      _camTarget.set(
+        THREE.MathUtils.lerp(this.bikePos.x, this.bossLockTarget.x, 0.28),
+        THREE.MathUtils.lerp(this.bikePos.y + 2.2, this.bossLockTarget.y + 2.4, 0.25),
+        THREE.MathUtils.lerp(this.bikePos.z, this.bossLockTarget.z, 0.28),
+      );
+    } else {
+      _camTarget.set(this.bikePos.x, this.bikePos.y + 2.2, this.bikePos.z);
+    }
     this.smoothLookTarget.lerp(_camTarget, camAlpha);
 
     camera.position.copy(this.smoothCamPos);
