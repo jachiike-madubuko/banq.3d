@@ -34,6 +34,7 @@ import { WorldTrickPark } from './trickPark';
 const _parkourRailPos = new THREE.Vector3();
 const _parkourRailTan = new THREE.Vector3();
 const _lockProj = new THREE.Vector3();
+const _v3 = new THREE.Vector3();
 
 export interface SquadHitSource {
   memberId: SquadMemberId;
@@ -347,8 +348,14 @@ interface PooledProjectile {
   homing: boolean;
   slowTarget: boolean;
   pullTarget: boolean;
-  mesh: THREE.Mesh;
+  baseColorHex: string;
+  mesh: THREE.Group;
+  coreMesh: THREE.Mesh;
   mat: THREE.MeshBasicMaterial;
+  haloMesh: THREE.Mesh;
+  haloMat: THREE.MeshBasicMaterial;
+  tailMesh: THREE.Mesh;
+  tailMat: THREE.MeshBasicMaterial;
 }
 
 interface PooledShockRing {
@@ -531,19 +538,52 @@ export class BanqCombatSystem {
     this.particlePoints.frustumCulled = false;
     this.group.add(this.particlePoints);
 
-    // 2. Pooled Projectiles
-    const projGeo = new THREE.OctahedronGeometry(0.58, 1);
+    // 2. Pooled Projectiles (Composite High-Visibility Beacon + Danger Halo + Directional Streak Trail)
+    const projGeo = new THREE.OctahedronGeometry(0.56, 1);
+    const innerCoreGeo = new THREE.SphereGeometry(0.32, 8, 8);
+    const innerCoreMat = new THREE.MeshBasicMaterial({ color: '#ffffff' });
+    const haloGeo = new THREE.TorusGeometry(0.95, 0.11, 8, 20);
+    const tailGeo = new THREE.ConeGeometry(0.36, 3.6, 8);
+    tailGeo.rotateX(Math.PI / 2);
+    tailGeo.translate(0, 0, -1.9);
+
     for (let i = 0; i < MAX_PROJECTILES; i++) {
+      const root = new THREE.Group();
       const mat = new THREE.MeshBasicMaterial({
         color: '#ff6b35',
+        transparent: true,
+        opacity: 0.94,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      });
+      const coreMesh = new THREE.Mesh(projGeo, mat);
+      const hotCenter = new THREE.Mesh(innerCoreGeo, innerCoreMat);
+      coreMesh.add(hotCenter);
+
+      const haloMat = new THREE.MeshBasicMaterial({
+        color: '#ff3b5c',
         transparent: true,
         opacity: 0.92,
         blending: THREE.AdditiveBlending,
         depthWrite: false,
+        side: THREE.DoubleSide,
       });
-      const mesh = new THREE.Mesh(projGeo, mat);
-      mesh.visible = false;
-      this.group.add(mesh);
+      const haloMesh = new THREE.Mesh(haloGeo, haloMat);
+      haloMesh.visible = false;
+
+      const tailMat = new THREE.MeshBasicMaterial({
+        color: '#ff6b35',
+        transparent: true,
+        opacity: 0.62,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      });
+      const tailMesh = new THREE.Mesh(tailGeo, tailMat);
+
+      root.add(coreMesh, haloMesh, tailMesh);
+      root.visible = false;
+      this.group.add(root);
+
       this.projectiles.push({
         active: false,
         fromPlayer: true,
@@ -560,8 +600,14 @@ export class BanqCombatSystem {
         homing: false,
         slowTarget: false,
         pullTarget: false,
-        mesh,
+        baseColorHex: '#ff6b35',
+        mesh: root,
+        coreMesh,
         mat,
+        haloMesh,
+        haloMat,
+        tailMesh,
+        tailMat,
       });
     }
 
@@ -1486,10 +1532,25 @@ export class BanqCombatSystem {
     slot.homing = Boolean(opts.homing);
     slot.slowTarget = Boolean(opts.slowTarget);
     slot.pullTarget = Boolean(opts.pullTarget);
-    slot.mat.color.set(opts.colorHex);
+    slot.baseColorHex = opts.colorHex;
+    slot.mat.color.set(opts.fromPlayer ? opts.colorHex : '#ff4d6d');
+    slot.tailMat.color.set(opts.fromPlayer ? opts.colorHex : '#ff9f43');
+    slot.tailMat.opacity = opts.fromPlayer ? 0.45 : 0.72;
+    slot.tailMesh.scale.set(1, 1, opts.fromPlayer ? 0.62 : 1.25);
+    slot.haloMesh.visible = !opts.fromPlayer;
+    slot.haloMat.color.set('#ff3b5c');
+    slot.haloMesh.scale.setScalar(1.0);
     slot.mesh.position.copy(opts.pos);
-    slot.mesh.scale.setScalar(opts.fromPlayer ? 1.15 : 0.92);
+    slot.mesh.scale.setScalar(opts.fromPlayer ? 1.12 : 1.28);
+    if (opts.vel.lengthSq() > 0.01) {
+      _v3.copy(opts.pos).add(opts.vel);
+      slot.mesh.lookAt(_v3);
+    }
     slot.mesh.visible = true;
+    if (!opts.fromPlayer) {
+      // Crisp launch muzzle flash so incoming enemy fire is immediately visible!
+      this.emitSparks(opts.pos.x, opts.pos.y, opts.pos.z, 8, '#ff9f43', 9, 2);
+    }
   }
 
   /**
@@ -2528,9 +2589,20 @@ export class BanqCombatSystem {
 
     for (const p of this.projectiles) {
       if (!p.active || p.fromPlayer) continue;
-      if (p.pos.distanceTo(playerPos) < 8.5) {
-        p.active = false;
-        p.mesh.visible = false;
+      if (p.pos.distanceTo(playerPos) < 10.8) {
+        // Deflect parried enemy projectile straight back with homing surge!
+        p.fromPlayer = true;
+        p.homing = true;
+        p.age = 0;
+        p.maxAge = 2.0;
+        p.damage = Math.round(34 * multBoost);
+        p.comboTier = comboTier;
+        p.damageMult = multBoost;
+        p.vel.negate().multiplyScalar(1.55);
+        p.mat.color.set('#ffe08a');
+        p.tailMat.color.set('#7eeeff');
+        p.haloMesh.visible = false;
+        this.emitSparks(p.pos.x, p.pos.y, p.pos.z, 18, '#ffe08a', 15, 5);
         parried = true;
       }
     }
@@ -2607,6 +2679,32 @@ export class BanqCombatSystem {
     }
 
     return { parried, events: ev };
+  }
+
+  /**
+   * Tracks the closest incoming enemy projectile for crisp HUD parry/dodge awareness.
+   */
+  public getIncomingProjectileThreat(
+    playerPos: THREE.Vector3,
+  ): { distanceM: number; parryReady: boolean } | null {
+    let bestDist = 30;
+    for (const p of this.projectiles) {
+      if (!p.active || p.fromPlayer) continue;
+      const toPlayerX = playerPos.x - p.pos.x;
+      const toPlayerY = playerPos.y + 1.2 - p.pos.y;
+      const toPlayerZ = playerPos.z - p.pos.z;
+      const dist = Math.hypot(toPlayerX, toPlayerY, toPlayerZ);
+      if (dist >= bestDist) continue;
+      const dot = toPlayerX * p.vel.x + toPlayerY * p.vel.y + toPlayerZ * p.vel.z;
+      if (dot > 0 || dist < 11.5) {
+        bestDist = dist;
+      }
+    }
+    if (bestDist >= 30) return null;
+    return {
+      distanceM: Math.max(1, Math.round(bestDist)),
+      parryReady: bestDist <= 11.2,
+    };
   }
 
   /**
@@ -3596,8 +3694,30 @@ export class BanqCombatSystem {
 
       p.pos.addScaledVector(p.vel, safeDt);
       p.mesh.position.copy(p.pos);
-      p.mesh.rotation.y += safeDt * 8;
-      p.mesh.rotation.x += safeDt * 6;
+      if (p.vel.lengthSq() > 0.01) {
+        _v3.copy(p.pos).add(p.vel);
+        p.mesh.lookAt(_v3);
+      }
+      p.coreMesh.rotation.y += safeDt * 9;
+      p.coreMesh.rotation.x += safeDt * 7;
+
+      // High-visibility proximity Parry Flare for incoming enemy projectiles
+      if (!p.fromPlayer) {
+        const distToPlayer = p.pos.distanceTo(playerPos);
+        const inParryWindow = distToPlayer <= 11.2;
+        p.haloMesh.visible = true;
+        p.haloMesh.rotation.z += safeDt * (inParryWindow ? 12 : 4.5);
+        if (inParryWindow) {
+          p.haloMat.color.set('#fff099');
+          p.mat.color.set('#ffe08a');
+          const pulse = 1.28 + Math.sin(p.age * 28) * 0.22;
+          p.haloMesh.scale.setScalar(pulse);
+        } else {
+          p.haloMat.color.set('#ff3b5c');
+          p.mat.color.set('#ff5270');
+          p.haloMesh.scale.setScalar(1.0);
+        }
+      }
 
       if (p.fromPlayer) {
         for (const e of this.enemies) {
@@ -4020,11 +4140,11 @@ export class BanqCombatSystem {
           fromPlayer: false,
           element: e.element,
           pos: new THREE.Vector3(e.pos.x, e.pos.y + 3.2, e.pos.z),
-          vel: new THREE.Vector3(bx * 21, -0.8, bz * 21),
+          vel: new THREE.Vector3(bx * 18.0, -0.65, bz * 18.0),
           damage: 14,
-          radius: 1.4,
+          radius: 1.35,
           colorHex: cfg.colorHex,
-          maxAge: 2.6,
+          maxAge: 3.1,
         });
       }
       ev.cameraShake = Math.max(ev.cameraShake, 0.5);
@@ -4041,8 +4161,8 @@ export class BanqCombatSystem {
         ev.cameraShake = Math.max(ev.cameraShake, 0.4);
       }
     } else {
-      // Ranged elemental bolt
-      _v2.set(dx * invD * 22, (playerPos.y + 1.0 - (e.pos.y + 2.0)) * 0.55, dz * invD * 22);
+      // Ranged elemental bolt (calibrated speed + high-vis trail for clean dodge/parry reads)
+      _v2.set(dx * invD * 18.5, (playerPos.y + 1.05 - (e.pos.y + 2.0)) * 0.5, dz * invD * 18.5);
       this.spawnProjectile({
         fromPlayer: false,
         element: e.element,
@@ -4051,6 +4171,7 @@ export class BanqCombatSystem {
         damage: 11,
         radius: 1.2,
         colorHex: cfg.colorHex,
+        maxAge: 3.0,
       });
     }
   }

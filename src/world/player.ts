@@ -20,6 +20,19 @@ import {
 } from './regions/myceliumRave';
 import { groundHeightAt, WATER_LEVEL, WORLD_PLAYABLE_RADIUS } from './terrain';
 import { ProceduralTextures } from './textures';
+import {
+  createEmptySentenceSteps,
+  DEFAULT_TRAVERSAL_ASSISTS,
+  GuideSurfaceClass,
+  inferVerticalLayer,
+  LandingGrade,
+  LAYER_LABELS,
+  MovementSentenceWord,
+  SENTENCE_WORD_ORDER,
+  TRAVERSAL_TUNING,
+  TraversalAssistsState,
+  VerticalLayer,
+} from './traversalTuning';
 import { WorldTrickPark } from './trickPark';
 
 export type CameraMode = 'third-person' | 'free-cam';
@@ -69,11 +82,14 @@ export interface PlayerActionCallbacks {
   onEmitSparks?: (x: number, y: number, z: number, count: number, colorHex: string, speed?: number) => void;
   onOlliePop?: (isInlineSkates: boolean) => void;
   onRailSnap?: () => void;
-  onGrindSpark?: (pitchBoost: number) => void;
+  onGrindSpark?: (pitchBoost: number, surfaceClass?: GuideSurfaceClass) => void;
   onWallJump?: () => void;
   onRailOrWallBoost?: (kind: 'rail' | 'wall', trickLabel: string) => void;
   onTrickScored?: (label: string, points: number, multiplier: number) => void;
   onComboBanked?: (bankedPoints: number, bindingGain: number) => void;
+  onLandingGrade?: (grade: LandingGrade) => void;
+  onSentenceComplete?: (bonusPoints: number) => void;
+  onVehicleBounce?: (label: string) => void;
 }
 
 const _forward = new THREE.Vector3();
@@ -171,6 +187,128 @@ const BIKE_AIR_TIERS: Record<TrickTier, TrickSpec[]> = {
   ],
 };
 
+type TrickKey = 'J' | 'K' | 'L' | 'I' | 'N';
+type TrickPoseStyle = 'grab' | 'tweak' | 'handplant' | 'stall' | 'elemental';
+
+interface TrickModeMoveDef {
+  label: string;
+  points: number;
+  pose: TrickPoseStyle;
+  style?: FlipStyle;
+  turns?: number;
+}
+
+const TRICK_CODE_TO_KEY: Partial<Record<string, TrickKey>> = {
+  KeyJ: 'J',
+  KeyK: 'K',
+  KeyL: 'L',
+  KeyI: 'I',
+  KeyN: 'N',
+};
+
+const DANTE_AIR_KEY_TRICKS: Record<TrickKey, TrickModeMoveDef> = {
+  J: { label: 'KICKFLIP', points: 210, pose: 'tweak', style: 'board', turns: 1 },
+  K: { label: 'INDY GRAB', points: 220, pose: 'grab' },
+  L: { label: '360 SHUVIT', points: 240, pose: 'tweak', style: 'board', turns: 1.5 },
+  I: { label: 'METHOD AIR', points: 250, pose: 'tweak' },
+  N: { label: 'CHRIST AIR', points: 280, pose: 'stall' },
+};
+
+const ZEFERRA_AIR_KEY_TRICKS: Record<TrickKey, TrickModeMoveDef> = {
+  J: { label: 'SAFETY GRAB', points: 210, pose: 'grab' },
+  K: { label: 'MUTE GRAB', points: 220, pose: 'grab' },
+  L: { label: 'PHASE 360 TWIST', points: 240, pose: 'tweak', style: 'spin', turns: 1 },
+  I: { label: 'UNITY GRAB', points: 250, pose: 'tweak' },
+  N: { label: 'QUANTUM STARFISH', points: 280, pose: 'stall' },
+};
+
+const DANTE_RAIL_KEY_TRICKS: Record<TrickKey, TrickModeMoveDef> = {
+  J: { label: '50-50 GRIND', points: 200, pose: 'tweak' },
+  K: { label: 'BOARDSLIDE', points: 220, pose: 'grab' },
+  L: { label: 'NOSEBLUNT', points: 250, pose: 'handplant' },
+  I: { label: 'CROOKED GRIND', points: 240, pose: 'tweak' },
+  N: { label: 'DARKSLIDE', points: 290, pose: 'stall' },
+};
+
+const ZEFERRA_RAIL_KEY_TRICKS: Record<TrickKey, TrickModeMoveDef> = {
+  J: { label: 'SOUL GRIND', points: 200, pose: 'tweak' },
+  K: { label: 'ROYAL GRIND', points: 220, pose: 'grab' },
+  L: { label: 'ACID GRIND', points: 250, pose: 'tweak' },
+  I: { label: 'MIZOU SLIDE', points: 240, pose: 'handplant' },
+  N: { label: 'TRUE TOP-SOUL', points: 290, pose: 'stall' },
+};
+
+const COMBO_PAIR_TRICKS: Record<
+  string,
+  {
+    danteAir: TrickModeMoveDef;
+    zeferraAir: TrickModeMoveDef;
+    danteRail: TrickModeMoveDef;
+    zeferraRail: TrickModeMoveDef;
+  }
+> = {
+  'J+K': {
+    danteAir: { label: 'PLASMA VARIAL FLIP', points: 380, pose: 'elemental', style: 'board', turns: 1.5 },
+    zeferraAir: { label: 'PHASE BIO-GRAB', points: 380, pose: 'elemental', style: 'spin', turns: 1 },
+    danteRail: { label: 'THERMAL SMITH TRANSFER', points: 360, pose: 'elemental' },
+    zeferraRail: { label: 'QUANTUM UNITY SWAP', points: 360, pose: 'elemental' },
+  },
+  'K+L': {
+    danteAir: { label: 'SUPERHEATED BENIHANA', points: 410, pose: 'elemental' },
+    zeferraAir: { label: 'VORTEX UNITY 540', points: 410, pose: 'elemental', style: 'spin', turns: 1.5 },
+    danteRail: { label: 'EMBER FEEBLE SLIDE', points: 380, pose: 'elemental' },
+    zeferraRail: { label: 'AERO ROYAL SWITCH', points: 380, pose: 'elemental' },
+  },
+  'I+J': {
+    danteAir: { label: 'MC-TWIST IGNITION', points: 430, pose: 'elemental', style: 'corkscrew', turns: 1.5 },
+    zeferraAir: { label: 'ZERO-G MISTY GRAB', points: 430, pose: 'elemental', style: 'corkscrew', turns: 1.5 },
+    danteRail: { label: 'BLAZE LIPSLIDE', points: 390, pose: 'elemental' },
+    zeferraRail: { label: 'WIND-CARVE TORQUE', points: 390, pose: 'elemental' },
+  },
+  'I+K': {
+    danteAir: { label: 'DRAGON TAIL-TWEAK', points: 400, pose: 'elemental' },
+    zeferraAir: { label: 'ALABASTER STALEFISH', points: 400, pose: 'elemental' },
+    danteRail: { label: 'CALDERA HURRICANE', points: 380, pose: 'elemental' },
+    zeferraRail: { label: 'PRISM SAVANNAH GRIND', points: 380, pose: 'elemental' },
+  },
+  'I+L': {
+    danteAir: { label: 'SOLAR 720 HARDFLIP', points: 470, pose: 'elemental', style: 'board', turns: 2 },
+    zeferraAir: { label: 'QUANTUM CORK 720', points: 470, pose: 'elemental', style: 'corkscrew', turns: 2 },
+    danteRail: { label: 'OVERCLOCK BLUNT-SPIN', points: 420, pose: 'elemental' },
+    zeferraRail: { label: 'SUPERPOSITION 360 SOUL', points: 420, pose: 'elemental' },
+  },
+  'J+L': {
+    danteAir: { label: 'LASER FLIP OVERDRIVE', points: 440, pose: 'elemental', style: 'board', turns: 2 },
+    zeferraAir: { label: 'HYPER-SHIFT 540', points: 440, pose: 'elemental', style: 'spin', turns: 1.5 },
+    danteRail: { label: 'KINETIC NOSEGRIND SWAP', points: 400, pose: 'elemental' },
+    zeferraRail: { label: 'TWIN-EDGE BACKSLIDE', points: 400, pose: 'elemental' },
+  },
+  'J+N': {
+    danteAir: { label: 'HYDROGEN CHRIST AIR', points: 490, pose: 'stall' },
+    zeferraAir: { label: 'TWIN-RING STARFISH', points: 490, pose: 'stall' },
+    danteRail: { label: 'ONE-FOOT RAIL MANUAL', points: 440, pose: 'handplant' },
+    zeferraRail: { label: 'ONE-BLADE QUANTUM STALL', points: 440, pose: 'handplant' },
+  },
+  'K+N': {
+    danteAir: { label: 'CALDERA AIRWALK', points: 470, pose: 'stall' },
+    zeferraAir: { label: 'SKYLINE ROCKET GRAB', points: 470, pose: 'stall' },
+    danteRail: { label: 'INVERTED RAIL HANDPLANT', points: 450, pose: 'handplant' },
+    zeferraRail: { label: 'AERO PALM-STALL GRIND', points: 450, pose: 'handplant' },
+  },
+  'L+N': {
+    danteAir: { label: 'ATOMIC NOSE-BONE 540', points: 500, pose: 'elemental', style: 'corkscrew', turns: 1.5 },
+    zeferraAir: { label: 'ENTANGLED ROYAL 540', points: 500, pose: 'elemental', style: 'corkscrew', turns: 1.5 },
+    danteRail: { label: 'FLAME DARKSLIDE TRANSFER', points: 460, pose: 'elemental' },
+    zeferraRail: { label: 'PHASE TOP-ACID SWITCH', points: 460, pose: 'elemental' },
+  },
+  'I+N': {
+    danteAir: { label: 'FIFTH-ELEMENT SUPERNOVA', points: 540, pose: 'elemental', style: 'double_backflip', turns: 2 },
+    zeferraAir: { label: 'GENESIS SEAM 900', points: 540, pose: 'elemental', style: 'corkscrew', turns: 2.5 },
+    danteRail: { label: 'GENESIS RAIL OVERDRIVE', points: 500, pose: 'elemental' },
+    zeferraRail: { label: 'HARMONIC RAIL RESONANCE', points: 500, pose: 'elemental' },
+  },
+};
+
 /**
  * Dual-Character Skate 3 / Jet Set Radio Future + Element-Tech Action Controller
  * - Live switching between Dante (Energy Skateboard) and Zeferra (Kinetic Inline Skates)
@@ -194,9 +332,9 @@ export class WorldPlayer {
   public readonly position = new THREE.Vector3(0, 2.4, 24);
   public readonly velocity = new THREE.Vector3();
   public yaw = 0;
-  public pitch = -0.1;
-  public cameraDistance = 12.2;
-  public targetCameraDistance = 12.2;
+  public pitch = -0.07;
+  public cameraDistance = 9.0;
+  public targetCameraDistance = 9.0;
   public cameraMode: CameraMode = 'third-person';
   public onGround = true;
   public isGliding = false;
@@ -254,6 +392,7 @@ export class WorldPlayer {
   private walkCycle = 0;
   private danceSpinOffset = 0;
   private cameraShake = 0;
+  private manualOrbitCooldown = 0;
 
   // Hover Bike aerial stunt state
   private bikeTrickTimer = 0;
@@ -275,10 +414,55 @@ export class WorldPlayer {
   public bestCombo = 0;
   public totalTrickScore = 0;
   public comboBankedFlash = 0;
+  public trickModeActive = false;
+  public trickModeContext: 'none' | 'air' | 'rail' = 'none';
+  public activeRotationLabel = '';
+  public lastTrickInput = '';
+  public bailFlash = 0;
+  public bailMessage = '';
+
   private trickLabelTimer = 0;
   private comboGraceTimer = 0;
   private readonly comboGraceMax = 2.1;
   private trickCycleIdx = 0;
+  private bailStumbleTimer = 0;
+
+  // Space-Hold Rail vs Tap-Jump disambiguation + Manual 3D Rotation + J/K/L/I/N Chord/Sequence Buffer
+  private railSpaceHeld = false;
+  private railSpaceHoldTimer = 0;
+  private railTrickUsedDuringHold = false;
+  private manualPitch = 0;
+  private manualSpin = 0;
+  private manualRoll = 0;
+  private accumPitchRad = 0;
+  private accumSpinRad = 0;
+  private completedFlips = 0;
+  private completedHalfSpins = 0;
+  private pendingTrickKey: TrickKey | null = null;
+  private pendingTrickChordTimer = 0;
+  private prevTrickKey: TrickKey | null = null;
+  private prevTrickSeqTimer = 0;
+  private trickPoseTimer = 0;
+  private trickPoseStyle: TrickPoseStyle = 'grab';
+  private railLeanDir = 0;
+
+  // Traversal City Dev Spec: Assists/God Flow, L0-L4 Layering, Transfers & Movement Sentence
+  public assists: TraversalAssistsState = { ...DEFAULT_TRAVERSAL_ASSISTS };
+  public currentLayer: VerticalLayer = 0;
+  public sentenceSteps: Record<MovementSentenceWord, boolean> = createEmptySentenceSteps();
+  public sentenceCompletedCount = 0;
+  public sentenceFlashBanner = '';
+  public lastLandingGrade: LandingGrade | null = null;
+  public landingGradeTimer = 0;
+  public transferChainCount = 0;
+  public activeSurfaceClass: GuideSurfaceClass | null = null;
+  private sentenceFlashTimer = 0;
+  private lastGuideRailIdx = -1;
+  private lastGuideLayer: VerticalLayer = 0;
+  private touchedGroundSinceGuide = true;
+  private vehicleBounceCooldown = 0;
+  private prevYForVehicle = 0;
+  private landingCrouchTimer = 0;
 
   // Combat visual buffs & Boss Arena Mode state
   public shieldTimer = 0;
@@ -405,21 +589,152 @@ export class WorldPlayer {
     this.keys.clear();
     this.dragging = false;
     this.pointerDownButton = -1;
+    this.railSpaceHeld = false;
+    this.trickModeActive = false;
+    this.trickModeContext = 'none';
+    this.pendingTrickKey = null;
+    this.pendingTrickChordTimer = 0;
+  }
+
+  public isTrickModeInputCaptured(): boolean {
+    if (this.ridingBike || this.inMyceliumRave || this.cameraMode !== 'third-person') return false;
+    if (!this.keys.has('Space')) return false;
+    return !this.onGround || this.grindingRailIdx >= 0;
+  }
+
+  private getActiveGraceMax(): number {
+    if (this.assists.godFlow) return 9.0;
+    return this.assists.extendedComboTimer
+      ? TRAVERSAL_TUNING.extendedGroundGraceSec
+      : TRAVERSAL_TUNING.baseGroundGraceSec;
+  }
+
+  private markSentenceWord(word: MovementSentenceWord): void {
+    if (this.sentenceSteps[word]) return;
+    this.sentenceSteps[word] = true;
+    const allComplete = SENTENCE_WORD_ORDER.every((w) => this.sentenceSteps[w]);
+    if (allComplete) {
+      this.sentenceCompletedCount += 1;
+      const bonus = TRAVERSAL_TUNING.fullSentenceBonusPts;
+      this.sentenceFlashBanner = `FULL SENTENCE COMPLETE · +${bonus}`;
+      this.sentenceFlashTimer = 2.6;
+      this.comboMultiplier = Math.min(8, this.comboMultiplier + 1);
+      this.addTrick('FULL SENTENCE BONUS', bonus, 'gear');
+      this.cb.onSentenceComplete?.(bonus);
+      this.cb.onEmitSparks?.(
+        this.position.x,
+        this.position.y + 1.1,
+        this.position.z,
+        30,
+        '#ffe08a',
+        18,
+      );
+      this.sentenceSteps = createEmptySentenceSteps();
+      this.sentenceSteps.approach = true;
+    }
   }
 
   public breakCombo(): void {
+    if (this.assists.godFlow) return;
     this.pendingComboPoints = 0;
     this.comboMultiplier = 1;
     this.comboGraceTimer = 0;
+    this.transferChainCount = 0;
+    this.sentenceSteps = createEmptySentenceSteps();
     this.trickFeed = [];
     this.currentTrickLabel = 'COMBO BROKEN';
     this.trickLabelTimer = 1.1;
+  }
+
+  public triggerBail(reason: 'landing' | 'midair_hit'): void {
+    // God Flow Assist: automatically recovers orientation & preserves flow with zero bails!
+    if (this.assists.godFlow) {
+      this.manualPitch = 0;
+      this.manualSpin = 0;
+      this.manualRoll = 0;
+      this.accumPitchRad = 0;
+      this.accumSpinRad = 0;
+      this.completedFlips = 0;
+      this.completedHalfSpins = 0;
+      this.lastLandingGrade = 'clean';
+      this.landingGradeTimer = 1.25;
+      this.cb.onLandingGrade?.('clean');
+      this.cb.onEmitSparks?.(this.position.x, this.position.y + 0.5, this.position.z, 14, '#7eeeff', 12);
+      return;
+    }
+
+    const hadCombo = this.pendingComboPoints > 0;
+    this.pendingComboPoints = 0;
+    this.comboMultiplier = 1;
+    this.comboGraceTimer = 0;
+    this.transferChainCount = 0;
+    this.sentenceSteps = createEmptySentenceSteps();
+    this.lastLandingGrade = 'bail';
+    this.landingGradeTimer = 1.65;
+    this.trickFeed = [];
+    this.trickModeActive = false;
+    this.trickModeContext = 'none';
+    this.activeRotationLabel = '';
+    this.isGliding = false;
+    this.grindingRailIdx = -1;
+    this.wallRiding = false;
+    this.railSpaceHeld = false;
+    this.pendingTrickKey = null;
+    this.pendingTrickChordTimer = 0;
+    this.flipAnimTimer = 0;
+    this.trickPoseTimer = 0;
+    this.bailStumbleTimer = reason === 'landing' ? TRAVERSAL_TUNING.bailRecoverySec : 0.52;
+    this.bailFlash = 1.9;
+    this.bailMessage =
+      reason === 'landing'
+        ? hadCombo
+          ? 'BAIL! LANDED MISALIGNED · COMBO LOST'
+          : 'BAIL! ALIGN BEFORE TOUCHDOWN'
+        : hadCombo
+          ? 'HIT IN MID-AIR · COMBO BROKEN'
+          : 'KNOCKED OUT OF AIR!';
+    this.currentTrickLabel =
+      reason === 'landing' ? 'BAIL! COMBO LOST' : 'MID-AIR HIT · COMBO BROKEN';
+    this.trickLabelTimer = 1.75;
+    this.manualPitch = 0;
+    this.manualSpin = 0;
+    this.manualRoll = 0;
+    this.accumPitchRad = 0;
+    this.accumSpinRad = 0;
+    this.completedFlips = 0;
+    this.completedHalfSpins = 0;
+
+    if (reason === 'landing') {
+      this.velocity.x *= 0.35;
+      this.velocity.z *= 0.35;
+    } else {
+      this.velocity.x *= 0.55;
+      this.velocity.z *= 0.55;
+      this.velocity.y = Math.min(this.velocity.y, -4.5);
+    }
+
+    this.triggerCameraShake(reason === 'landing' ? 0.78 : 0.85);
+    this.cb.onEmitSparks?.(
+      this.position.x,
+      this.position.y + 0.65,
+      this.position.z,
+      24,
+      '#ef4444',
+      14,
+    );
+    this.cb.onStateChange?.();
   }
 
   public resetComboAndScores(): void {
     this.pendingComboPoints = 0;
     this.comboMultiplier = 1;
     this.comboGraceTimer = 0;
+    this.transferChainCount = 0;
+    this.sentenceSteps = createEmptySentenceSteps();
+    this.sentenceFlashBanner = '';
+    this.sentenceFlashTimer = 0;
+    this.lastLandingGrade = null;
+    this.landingGradeTimer = 0;
     this.trickFeed = [];
     this.currentTrickLabel = '';
     this.trickLabelTimer = 0;
@@ -429,6 +744,7 @@ export class WorldPlayer {
 
   public getComboGraceRatio(): number {
     if (this.pendingComboPoints <= 0) return 0;
+    if (this.assists.godFlow) return 1;
     if (
       this.grindingRailIdx >= 0 ||
       this.wallRiding ||
@@ -437,12 +753,13 @@ export class WorldPlayer {
     ) {
       return 1;
     }
-    return clamp(this.comboGraceTimer / this.comboGraceMax, 0, 1);
+    return clamp(this.comboGraceTimer / this.getActiveGraceMax(), 0, 1);
   }
 
   public extendComboGrace(bonusSec = 0.9): void {
     if (this.pendingComboPoints <= 0) return;
-    this.comboGraceTimer = Math.min(this.comboGraceMax, this.comboGraceTimer + bonusSec);
+    const maxGrace = this.getActiveGraceMax();
+    this.comboGraceTimer = Math.min(maxGrace, this.comboGraceTimer + bonusSec);
   }
 
   public getTraversalSync(): PlayerTraversalSync {
@@ -530,6 +847,135 @@ export class WorldPlayer {
     this.flipAxis = this.trickCycleIdx % 2 === 0 ? 'z' : 'x';
   }
 
+  private getDirectionalModifier(): { tag: string; prefix: string; bonusPts: number } | null {
+    const up = this.keys.has('KeyW') || this.keys.has('ArrowUp');
+    const down = this.keys.has('KeyS') || this.keys.has('ArrowDown');
+    const left = this.keys.has('KeyA') || this.keys.has('ArrowLeft');
+    const right = this.keys.has('KeyD') || this.keys.has('ArrowRight');
+    if (up && !down) return { tag: 'W', prefix: 'FORWARD', bonusPts: 75 };
+    if (down && !up) return { tag: 'S', prefix: 'BACK-TUCK', bonusPts: 75 };
+    if (left && !right) return { tag: 'A', prefix: 'TWEAKED', bonusPts: 85 };
+    if (right && !left) return { tag: 'D', prefix: 'STYLISH', bonusPts: 85 };
+    return null;
+  }
+
+  private executeTrickModeMove(
+    keysUsed: TrickKey[],
+    inputNotation: string,
+    isChordOrSequence: boolean,
+  ): void {
+    const onRail = this.grindingRailIdx >= 0;
+    const isSkates = this.activeCharacter === 'zeferra';
+    const stanceColor = ELEMENT_CONFIGS[this.activeElement].colorHex;
+    const dirMod = this.getDirectionalModifier();
+
+    let moveDef: TrickModeMoveDef;
+    if (isChordOrSequence && keysUsed.length === 2) {
+      const pairKey = [...keysUsed].sort().join('+');
+      const pairEntry = COMBO_PAIR_TRICKS[pairKey];
+      if (pairEntry) {
+        moveDef = onRail
+          ? isSkates
+            ? pairEntry.zeferraRail
+            : pairEntry.danteRail
+          : isSkates
+            ? pairEntry.zeferraAir
+            : pairEntry.danteAir;
+      } else {
+        const k = keysUsed[keysUsed.length - 1];
+        moveDef = onRail
+          ? isSkates
+            ? ZEFERRA_RAIL_KEY_TRICKS[k]
+            : DANTE_RAIL_KEY_TRICKS[k]
+          : isSkates
+            ? ZEFERRA_AIR_KEY_TRICKS[k]
+            : DANTE_AIR_KEY_TRICKS[k];
+      }
+    } else {
+      const k = keysUsed[0];
+      moveDef = onRail
+        ? isSkates
+          ? ZEFERRA_RAIL_KEY_TRICKS[k]
+          : DANTE_RAIL_KEY_TRICKS[k]
+        : isSkates
+          ? ZEFERRA_AIR_KEY_TRICKS[k]
+          : DANTE_AIR_KEY_TRICKS[k];
+    }
+
+    const label =
+      dirMod && !isChordOrSequence ? `${dirMod.prefix} ${moveDef.label}` : moveDef.label;
+    const totalPts = moveDef.points + (dirMod ? dirMod.bonusPts : 0);
+    this.lastTrickInput = dirMod && !isChordOrSequence ? `${dirMod.tag}+${inputNotation}` : inputNotation;
+    this.trickPoseStyle = moveDef.pose;
+    this.trickPoseTimer = isChordOrSequence ? 0.56 : 0.42;
+    this.trickCooldown = 0.24;
+
+    if (onRail) {
+      this.railTrickUsedDuringHold = true;
+      this.trickModeActive = true;
+      this.trickModeContext = 'rail';
+    } else {
+      // Subtle lift kick in glide mode so chaining air combos feels crisp & buoyant
+      this.velocity.y = Math.max(this.velocity.y, 1.8);
+    }
+
+    if (moveDef.style && !onRail) {
+      this.startFighterFlip({
+        label,
+        points: totalPts,
+        style: moveDef.style,
+        turns: moveDef.turns ?? 1,
+        duration: isChordOrSequence ? 0.52 : 0.42,
+      });
+    } else if (onRail && isChordOrSequence) {
+      this.flipAnimTimer = 0.36;
+      this.flipDuration = 0.36;
+      this.flipStyle = 'spin';
+      this.flipTurns = 1;
+    }
+
+    this.addTrick(label, totalPts, 'gear');
+    this.cb.onEmitSparks?.(
+      this.position.x,
+      this.position.y + 0.55,
+      this.position.z,
+      isChordOrSequence ? 24 : 13,
+      isChordOrSequence ? '#ffe08a' : stanceColor,
+      isChordOrSequence ? 16 : 11,
+    );
+  }
+
+  private handleTrickModeKey(key: TrickKey): void {
+    if (this.bailStumbleTimer > 0) return;
+
+    // 1. Check simultaneous 2-key chord with a buffered pending key (within 65ms window)!
+    if (this.pendingTrickKey && this.pendingTrickKey !== key && this.pendingTrickChordTimer > 0) {
+      const k1 = this.pendingTrickKey;
+      this.pendingTrickKey = null;
+      this.pendingTrickChordTimer = 0;
+      this.prevTrickKey = null;
+      this.prevTrickSeqTimer = 0;
+      this.executeTrickModeMove([k1, key], `${k1}+${key}`, true);
+      return;
+    }
+
+    // 2. Check rapid 2-key sequence combo (e.g. tapped J then quickly tapped K within 380ms)!
+    if (this.prevTrickKey && this.prevTrickKey !== key && this.prevTrickSeqTimer > 0) {
+      const k1 = this.prevTrickKey;
+      this.pendingTrickKey = null;
+      this.pendingTrickChordTimer = 0;
+      this.prevTrickKey = null;
+      this.prevTrickSeqTimer = 0;
+      this.executeTrickModeMove([k1, key], `${k1}→${key}`, true);
+      return;
+    }
+
+    // 3. Buffer briefly (65ms) to allow simultaneous 2-key chord detection before firing single trick
+    if (this.trickCooldown > 0) return;
+    this.pendingTrickKey = key;
+    this.pendingTrickChordTimer = 0.068;
+  }
+
   private triggerHoverBikeAerialTrick(prefixLabel?: string, dirSign?: number): void {
     if (this.bikeTrickCooldown > 0) return;
     const tier = getTrickTier(this.comboMultiplier);
@@ -599,6 +1045,15 @@ export class WorldPlayer {
 
     if (e.repeat) return;
 
+    // Space-Hold Trick Mode Input Capture (Airborne Glide OR Rail Grinding):
+    // Routes J / K / L / I / N cleanly into Trick Mode without firing attacks, lock-on, or Story Journal!
+    const trickKey = TRICK_CODE_TO_KEY[code];
+    if (trickKey && this.isTrickModeInputCaptured()) {
+      e.preventDefault();
+      this.handleTrickModeKey(trickKey);
+      return;
+    }
+
     if (code === 'KeyV') this.toggleCameraMode();
     if (code === 'KeyF' && (this.arenaConfineRadius <= 0 || this.arenaAllowsBike)) this.toggleHoverBike();
     if (code === 'KeyG') this.cb.onInteract?.();
@@ -643,7 +1098,14 @@ export class WorldPlayer {
     }
     if (code === 'Space' && this.cameraMode === 'third-person') {
       if (!this.ridingBike) {
-        this.jumpBufferTimer = 0.13;
+        if (this.grindingRailIdx >= 0) {
+          // On a rail: quick-tap Space = Rail Ollie Launch; hold Space = Rail Trick Mode!
+          this.railSpaceHeld = true;
+          this.railSpaceHoldTimer = 0;
+          this.railTrickUsedDuringHold = false;
+        } else {
+          this.jumpBufferTimer = 0.13;
+        }
       } else {
         // Hover Bike manual aerial flip when tapping Space with movement while airborne/moving fast!
         const hasMove =
@@ -674,6 +1136,17 @@ export class WorldPlayer {
 
   private readonly handleKeyUp = (e: KeyboardEvent) => {
     this.keys.delete(e.code);
+    if (e.code === 'Space') {
+      if (this.grindingRailIdx >= 0 && this.railSpaceHeld) {
+        if (!this.railTrickUsedDuringHold && this.railSpaceHoldTimer < 0.18) {
+          // Crisp quick-tap Space on a rail -> superpowered Rail Ollie Launch!
+          this.jumpBufferTimer = 0.14;
+        }
+      }
+      this.railSpaceHeld = false;
+      this.railSpaceHoldTimer = 0;
+      this.railTrickUsedDuringHold = false;
+    }
   };
 
   private readonly handlePointerDown = (e: PointerEvent) => {
@@ -700,6 +1173,9 @@ export class WorldPlayer {
     const sens = 0.0046;
     this.yaw -= dx * sens;
     this.pitch = clamp(this.pitch - dy * sens, -1.12, 0.8);
+    if (this.pointerMovedDist > 9) {
+      this.manualOrbitCooldown = 1.15;
+    }
   };
 
   private readonly handlePointerUp = (e: PointerEvent) => {
@@ -722,8 +1198,8 @@ export class WorldPlayer {
     if (!this.inputEnabled) return;
     this.targetCameraDistance = clamp(
       this.targetCameraDistance + e.deltaY * 0.014,
-      6.0,
-      44.0,
+      4.6,
+      38.0,
     );
   };
 
@@ -798,22 +1274,34 @@ export class WorldPlayer {
 
   public triggerDodgeDash(): void {
     if (this.ridingBike || this.isDancing) return;
+    const isAirDodge = !this.onGround && this.grindingRailIdx < 0 && !this.wallRiding;
     this.grindingRailIdx = -1;
     this.wallRiding = false;
-    this.invulnTimer = Math.max(this.invulnTimer, 0.42);
-    this.flipAnimTimer = 0.32;
+    this.railSpaceHeld = false;
+    this.invulnTimer = Math.max(this.invulnTimer, 0.48);
+    this.flipAnimTimer = 0.3;
+    this.flipDuration = 0.3;
+    this.flipStyle = 'spin';
+    this.flipTurns = 1;
     this.flipAxis = 'y';
+    // Air-parry levels out manual pitch smoothly so parrying mid-flip saves your landing!
+    if (isAirDodge) {
+      this.manualPitch = 0;
+      this.manualRoll = 0;
+      this.velocity.y = Math.max(this.velocity.y, 4.5);
+    }
     const fwdX = -Math.sin(this.avatarYaw);
     const fwdZ = -Math.cos(this.avatarYaw);
-    this.velocity.x = fwdX * 32;
-    this.velocity.z = fwdZ * 32;
+    const dashSpeed = isAirDodge ? 26 : 32;
+    this.velocity.x = fwdX * dashSpeed;
+    this.velocity.z = fwdZ * dashSpeed;
     this.cb.onEmitSparks?.(
       this.position.x,
       this.position.y + 0.9,
       this.position.z,
-      18,
+      20,
       ELEMENT_CONFIGS[this.activeElement].secondaryHex,
-      14,
+      15,
     );
     this.cb.onDodgeParry?.();
   }
@@ -925,15 +1413,19 @@ export class WorldPlayer {
     this.avatar.position.copy(this.position);
     this.avatar.rotation.set(0, this.avatarYaw, 0);
 
-    const camDist = Math.min(this.cameraDistance, 14);
+    const camDist = Math.min(this.cameraDistance, 11.5);
     const horiz = Math.cos(this.pitch) * camDist;
-    const vert = -Math.sin(this.pitch) * camDist + 3.2;
+    const vert = -Math.sin(this.pitch) * camDist + 2.65;
     this.smoothCamPos.set(
       this.position.x + Math.sin(this.yaw) * horiz,
       clamp(this.position.y + vert, y + 1.8, y + 22),
       this.position.z + Math.cos(this.yaw) * horiz,
     );
-    this.smoothLookTarget.set(this.position.x, this.position.y + 2.4, this.position.z);
+    this.smoothLookTarget.set(
+      this.position.x - Math.sin(this.yaw) * 4.2,
+      this.position.y + 2.0,
+      this.position.z - Math.cos(this.yaw) * 4.2,
+    );
 
     if (this.cameraMode === 'free-cam') this.freeCamPos.set(x, y + 7, z);
     if (camera) {
@@ -1059,9 +1551,9 @@ export class WorldPlayer {
       this.parkBikeBesidePlayer();
     }
 
-    const camDist = this.ridingBike ? this.cameraDistance + 3.0 : this.cameraDistance;
+    const camDist = this.ridingBike ? this.cameraDistance + 2.2 : this.cameraDistance;
     const horiz = Math.cos(this.pitch) * camDist;
-    const vert = -Math.sin(this.pitch) * camDist + 3.6;
+    const vert = -Math.sin(this.pitch) * camDist + (this.ridingBike ? 3.0 : 2.65);
     this.smoothCamPos.set(
       this.position.x + Math.sin(this.yaw) * horiz,
       this.position.y + vert,
@@ -1069,7 +1561,12 @@ export class WorldPlayer {
     );
     const camGround = Math.max(groundHeightAt(this.smoothCamPos.x, this.smoothCamPos.z), WATER_LEVEL) + 1.6;
     if (this.smoothCamPos.y < camGround) this.smoothCamPos.y = camGround;
-    this.smoothLookTarget.set(this.position.x, this.position.y + 2.4, this.position.z);
+    const lookAhead = this.ridingBike ? 6.0 : 4.2;
+    this.smoothLookTarget.set(
+      this.position.x - Math.sin(this.yaw) * lookAhead,
+      this.position.y + 2.05,
+      this.position.z - Math.cos(this.yaw) * lookAhead,
+    );
 
     if (this.cameraMode === 'free-cam') this.freeCamPos.set(x, gy + 18, z);
 
@@ -1105,6 +1602,43 @@ export class WorldPlayer {
     if (this.invulnTimer > 0) this.invulnTimer = Math.max(0, this.invulnTimer - safeDt);
     if (this.railBoostTimer > 0) this.railBoostTimer = Math.max(0, this.railBoostTimer - safeDt);
     if (this.comboBankedFlash > 0) this.comboBankedFlash = Math.max(0, this.comboBankedFlash - safeDt);
+    if (this.bailFlash > 0) {
+      this.bailFlash = Math.max(0, this.bailFlash - safeDt);
+      if (this.bailFlash === 0) this.bailMessage = '';
+    }
+    if (this.sentenceFlashTimer > 0) {
+      this.sentenceFlashTimer = Math.max(0, this.sentenceFlashTimer - safeDt);
+      if (this.sentenceFlashTimer === 0) this.sentenceFlashBanner = '';
+    }
+    if (this.landingGradeTimer > 0) {
+      this.landingGradeTimer = Math.max(0, this.landingGradeTimer - safeDt);
+      if (this.landingGradeTimer === 0) this.lastLandingGrade = null;
+    }
+    if (this.vehicleBounceCooldown > 0) {
+      this.vehicleBounceCooldown = Math.max(0, this.vehicleBounceCooldown - safeDt);
+    }
+    if (this.landingCrouchTimer > 0) {
+      this.landingCrouchTimer = Math.max(0, this.landingCrouchTimer - safeDt);
+    }
+    if (this.bailStumbleTimer > 0) this.bailStumbleTimer = Math.max(0, this.bailStumbleTimer - safeDt);
+    if (this.trickPoseTimer > 0) this.trickPoseTimer = Math.max(0, this.trickPoseTimer - safeDt);
+    if (this.prevTrickSeqTimer > 0) {
+      this.prevTrickSeqTimer = Math.max(0, this.prevTrickSeqTimer - safeDt);
+      if (this.prevTrickSeqTimer === 0) this.prevTrickKey = null;
+    }
+    if (this.pendingTrickChordTimer > 0 && this.pendingTrickKey) {
+      this.pendingTrickChordTimer = Math.max(0, this.pendingTrickChordTimer - safeDt);
+      if (this.pendingTrickChordTimer === 0) {
+        const keyToFire = this.pendingTrickKey;
+        this.pendingTrickKey = null;
+        this.prevTrickKey = keyToFire;
+        this.prevTrickSeqTimer = 0.38;
+        this.executeTrickModeMove([keyToFire], keyToFire, false);
+      }
+    }
+    if (this.manualOrbitCooldown > 0 && !this.dragging) {
+      this.manualOrbitCooldown = Math.max(0, this.manualOrbitCooldown - safeDt);
+    }
     if (this.trickLabelTimer > 0) {
       this.trickLabelTimer = Math.max(0, this.trickLabelTimer - safeDt);
       if (this.trickLabelTimer === 0 && this.pendingComboPoints === 0) {
@@ -1206,34 +1740,60 @@ export class WorldPlayer {
     const stanceColor = ELEMENT_CONFIGS[this.activeElement].colorHex;
     const isGrinding = this.grindingRailIdx >= 0;
 
-    // 1. RAIL GRINDING PHYSICS
+    // 1. RAIL / WIRE / LEDGE / POLE-TOP GRINDING PHYSICS (Spec §6: slope-reactive + surface-class SFX)
     if (isGrinding && !this.inMyceliumRave) {
+      const activeRail = trickPark.rails[this.grindingRailIdx];
       this.rideState = 'grinding';
       this.onGround = false;
       this.isGliding = false;
-      this.coyoteTimer = 0.14;
-      this.comboGraceTimer = 1.6;
-
-      const targetGrindSpeed = (isSkates ? 31.5 : 27.5) * (boost ? 1.24 : 1.0);
-      this.grindSpeed = THREE.MathUtils.damp(this.grindSpeed, targetGrindSpeed, 4.5, safeDt);
-      this.grindDist += this.grindDir * this.grindSpeed * safeDt;
+      this.coyoteTimer = TRAVERSAL_TUNING.coyoteTimeSec;
+      this.comboGraceTimer = this.getActiveGraceMax();
+      if (activeRail) {
+        this.currentLayer = activeRail.layer;
+        this.activeSurfaceClass = activeRail.surfaceClass;
+      }
+      this.markSentenceWord('grind');
 
       const sample = trickPark.sampleRail(this.grindingRailIdx, this.grindDist, _railPos, _railTan);
-      this.grindDist = sample.wrappedDist;
-      this.position.set(_railPos.x, _railPos.y + 0.14, _railPos.z);
-
       const dirX = _railTan.x * this.grindDir;
       const dirY = _railTan.y * this.grindDir;
       const dirZ = _railTan.z * this.grindDir;
-      this.velocity.set(dirX * this.grindSpeed, dirY * this.grindSpeed, dirZ * this.grindSpeed);
-      this.avatarYaw = Math.atan2(-dirX, -dirZ);
 
-      // Continuous rail sparks + grind SFX ticks
+      // Spec §6: Downhill slopes gain speed; uphill gently bleeds (God Flow ignores uphill bleed!)
+      const surfaceSpeedBonus = activeRail?.surfaceClass === 'wire' ? 4.5 : 0;
+      const targetGrindSpeed =
+        ((isSkates ? 31.5 : 27.5) + surfaceSpeedBonus) * (boost ? 1.24 : 1.0);
+      this.grindSpeed = THREE.MathUtils.damp(this.grindSpeed, targetGrindSpeed, 3.2, safeDt);
+      if (dirY < -0.04) {
+        this.grindSpeed += -dirY * TRAVERSAL_TUNING.downhillSlopeGain * safeDt;
+      } else if (dirY > 0.06 && !this.assists.godFlow) {
+        this.grindSpeed -= dirY * TRAVERSAL_TUNING.uphillSlopeBleed * safeDt;
+      }
+      this.grindSpeed = clamp(
+        this.grindSpeed,
+        this.assists.godFlow ? 24.0 : TRAVERSAL_TUNING.minGrindSpeed,
+        TRAVERSAL_TUNING.maxGrindSpeed,
+      );
+
+      this.grindDist += this.grindDir * this.grindSpeed * safeDt;
+      const nextSample = trickPark.sampleRail(this.grindingRailIdx, this.grindDist, _railPos, _railTan);
+      this.grindDist = nextSample.wrappedDist;
+      this.position.set(_railPos.x, _railPos.y + 0.14, _railPos.z);
+
+      this.velocity.set(
+        _railTan.x * this.grindDir * this.grindSpeed,
+        _railTan.y * this.grindDir * this.grindSpeed,
+        _railTan.z * this.grindDir * this.grindSpeed,
+      );
+      this.avatarYaw = Math.atan2(-_railTan.x * this.grindDir, -_railTan.z * this.grindDir);
+
+      // Continuous rail sparks + distinct surface-class SFX (rail / ledge / wire / pole_bar)
       this.grindSparkTimer -= safeDt;
       if (this.grindSparkTimer <= 0) {
         this.grindSparkTimer = 0.065;
-        this.cb.onEmitSparks?.(this.position.x, this.position.y + 0.08, this.position.z, 5, stanceColor, 9);
-        this.cb.onGrindSpark?.(clamp(this.grindSpeed / 36, 0, 1));
+        const sparkCol = activeRail?.surfaceClass === 'wire' ? '#7eeeff' : stanceColor;
+        this.cb.onEmitSparks?.(this.position.x, this.position.y + 0.08, this.position.z, 5, sparkCol, 9);
+        this.cb.onGrindSpark?.(clamp(this.grindSpeed / 36, 0, 1), activeRail?.surfaceClass ?? 'rail');
       }
 
       // Passive rail points every 0.45s
@@ -1243,7 +1803,32 @@ export class WorldPlayer {
         this.pendingComboPoints += 65;
       }
 
-      // Tap E while grinding -> Switch Grind Trick!
+      // Rail Trick Mode (Hold Space on rail to use J/K/L/I/N + directional balance modifiers!)
+      if (this.railSpaceHeld && this.keys.has('Space')) {
+        this.railSpaceHoldTimer += safeDt;
+        if (this.railSpaceHoldTimer >= 0.16 || this.railTrickUsedDuringHold) {
+          this.trickModeActive = true;
+          this.trickModeContext = 'rail';
+          this.railLeanDir = moveR;
+          this.activeRotationLabel =
+            moveR < 0
+              ? 'RAIL LEAN LEFT'
+              : moveR > 0
+                ? 'RAIL LEAN RIGHT'
+                : moveF > 0
+                  ? 'NOSE BALANCE'
+                  : moveF < 0
+                    ? 'TAIL BALANCE'
+                    : 'RAIL TRICK STANCE';
+        }
+      } else {
+        this.trickModeActive = false;
+        this.trickModeContext = 'none';
+        this.railLeanDir = 0;
+        this.activeRotationLabel = '';
+      }
+
+      // Tap E while grinding -> Quick Switch Grind Trick!
       if (this.trickBufferTimer > 0 && this.trickCooldown <= 0) {
         this.trickBufferTimer = 0;
         this.trickCooldown = 0.42;
@@ -1255,20 +1840,29 @@ export class WorldPlayer {
         this.cb.onEmitSparks?.(this.position.x, this.position.y + 0.3, this.position.z, 14, '#ffe08a', 13);
       }
 
-      // Jump off rail (Space) -> SUPERPOWERED FLIP LAUNCH + HIGHER JUMP + SPEED BOOST + COOLDOWN RECHARGE!
+      // Jump off rail (Space) -> SUPERPOWERED FLIP LAUNCH + TRANSFER READY + COOLDOWN RECHARGE!
       if (this.jumpBufferTimer > 0) {
         this.jumpBufferTimer = 0;
+        this.lastGuideRailIdx = this.grindingRailIdx;
+        this.lastGuideLayer = this.currentLayer;
+        this.touchedGroundSinceGuide = false;
         this.grindingRailIdx = -1;
-        this.railRegrabCooldown = 0.32;
+        this.activeSurfaceClass = null;
+        this.railRegrabCooldown = 0.26;
         this.railBoostTimer = 0.95;
+        this.markSentenceWord('launch');
 
         const curSpd = Math.hypot(this.velocity.x, this.velocity.z);
-        const boostSpd = clamp(Math.max(curSpd * 1.24, isSkates ? 31.0 : 28.5), 26.0, 42.0);
+        const boostSpd = clamp(
+          Math.max(curSpd * 1.18, (isSkates ? 30.0 : 27.5) * TRAVERSAL_TUNING.exitSpeedRetention),
+          25.0,
+          42.0,
+        );
         const nx = curSpd > 0.1 ? this.velocity.x / curSpd : -Math.sin(this.avatarYaw);
         const nz = curSpd > 0.1 ? this.velocity.z / curSpd : -Math.cos(this.avatarYaw);
         this.velocity.x = nx * boostSpd;
         this.velocity.z = nz * boostSpd;
-        this.velocity.y = isSkates ? 18.8 : 20.4; // Significantly higher than normal ollie!
+        this.velocity.y = isSkates ? 18.8 : 20.4;
 
         // Automatic escalating flip/trick animation on rail launch!
         const tier = getTrickTier(this.comboMultiplier);
@@ -1286,12 +1880,17 @@ export class WorldPlayer {
           tier >= 3 ? '#ffe08a' : stanceColor,
           17 + tier * 2,
         );
-      } else if (sample.reachedEnd) {
+      } else if (nextSample.reachedEnd) {
+        this.lastGuideRailIdx = this.grindingRailIdx;
+        this.lastGuideLayer = this.currentLayer;
+        this.touchedGroundSinceGuide = false;
         this.grindingRailIdx = -1;
-        this.railRegrabCooldown = 0.35;
+        this.activeSurfaceClass = null;
+        this.railRegrabCooldown = 0.3;
         this.railBoostTimer = 0.65;
-        this.velocity.x *= 1.16;
-        this.velocity.z *= 1.16;
+        this.markSentenceWord('launch');
+        this.velocity.x *= 1.12;
+        this.velocity.z *= 1.12;
         this.velocity.y = Math.max(this.velocity.y, 13.5);
         this.flipAnimTimer = 0.42;
         this.flipAxis = isSkates ? 'y' : 'x';
@@ -1351,68 +1950,264 @@ export class WorldPlayer {
         this.velocity.z += this.wallNormal.z * 8.5;
       }
     }
-    // 3. STANDARD SKATING / BLADING & AIRBORNE TRICK PHYSICS
+    // 3. STANDARD SKATING / BLADING & SPACE-HOLD AIRBORNE GLIDE + TRICK MODE PHYSICS
     else {
-      _forward.set(-Math.sin(this.yaw), 0, -Math.cos(this.yaw));
-      _right.set(Math.cos(this.yaw), 0, -Math.sin(this.yaw));
-      _move.set(0, 0, 0).addScaledVector(_forward, moveF).addScaledVector(_right, moveR);
+      const holdingSpaceAir =
+        !this.onGround &&
+        !this.inMyceliumRave &&
+        this.bailStumbleTimer <= 0 &&
+        this.keys.has('Space');
+      this.trickModeActive = holdingSpaceAir;
+      this.trickModeContext = holdingSpaceAir ? 'air' : 'none';
+      this.railLeanDir = 0;
 
-      const isMoving = _move.lengthSq() > 0.001;
-      // Asymmetric tuning: Zeferra inline skates accelerate faster & hit higher carve speed;
-      // Dante skateboard pumps smoothly with higher pop ollies!
-      const baseSpeed = isSkates ? 18.5 : 16.5;
-      const boostSpeed = isSkates ? 34.0 : 30.5;
-      const targetSpeed = boost ? boostSpeed : baseSpeed;
-      const accelDamp = this.onGround ? (isSkates ? 9.5 : 6.4) : 3.2;
-      const coastDamp = this.onGround ? (isSkates ? 4.5 : 2.8) : 0.75;
+      if (holdingSpaceAir) {
+        // SPACE-HOLD AIRBORNE TRICK + GLIDE MODE:
+        // WASD / Arrows become 3D flip & spin rotation controls instead of horizontal steering!
+        this.comboGraceTimer = Math.max(this.comboGraceTimer, 1.4);
+        const pitchRate = 6.2; // rad/s (~355 deg/s frontflip/backflip)
+        const spinRate = 7.4; // rad/s (~424 deg/s 360 spin)
 
-      if (isMoving) {
-        _move.normalize();
-        this.velocity.x = THREE.MathUtils.damp(this.velocity.x, _move.x * targetSpeed, accelDamp, safeDt);
-        this.velocity.z = THREE.MathUtils.damp(this.velocity.z, _move.z * targetSpeed, accelDamp, safeDt);
-        const moveYaw = Math.atan2(-_move.x, -_move.z);
-        const diff = Math.atan2(Math.sin(moveYaw - this.avatarYaw), Math.cos(moveYaw - this.avatarYaw));
-        this.avatarYaw += diff * (1 - Math.exp(-(isSkates ? 13.5 : 9.5) * safeDt));
-        this.carveLean = THREE.MathUtils.damp(this.carveLean, clamp(diff * 0.9, -0.42, 0.42), 9, safeDt);
-      } else {
-        this.velocity.x = THREE.MathUtils.damp(this.velocity.x, 0, coastDamp, safeDt);
-        this.velocity.z = THREE.MathUtils.damp(this.velocity.z, 0, coastDamp, safeDt);
+        if (moveF !== 0) {
+          const dPitch = moveF * pitchRate * safeDt;
+          this.manualPitch += dPitch;
+          this.accumPitchRad += dPitch;
+        }
+        if (moveR !== 0) {
+          const dSpin = -moveR * spinRate * safeDt;
+          this.manualSpin += dSpin;
+          this.accumSpinRad += dSpin;
+        }
+        const targetRoll = moveR !== 0 && moveF !== 0 ? -moveR * 0.65 : -moveR * 0.28;
+        this.manualRoll = THREE.MathUtils.damp(this.manualRoll, targetRoll, 9.5, safeDt);
+
+        // Award live flip milestones every full 360° of manual pitch!
+        const flipsNow = Math.floor(Math.abs(this.accumPitchRad) / (Math.PI * 2));
+        if (flipsNow > this.completedFlips) {
+          this.completedFlips = flipsNow;
+          const isFront = this.accumPitchRad > 0;
+          const flipName =
+            flipsNow >= 3
+              ? isFront
+                ? 'TRIPLE FRONTFLIP'
+                : 'TRIPLE BACKFLIP'
+              : flipsNow === 2
+                ? isFront
+                  ? 'DOUBLE FRONTFLIP'
+                  : 'DOUBLE BACKFLIP'
+                : isFront
+                  ? 'FRONTFLIP'
+                  : 'BACKFLIP';
+          this.lastTrickInput = isFront ? 'W FLIP' : 'S FLIP';
+          this.addTrick(flipName, 260 + (flipsNow - 1) * 140, 'gear');
+          this.cb.onEmitSparks?.(
+            this.position.x,
+            this.position.y + 0.5,
+            this.position.z,
+            18 + flipsNow * 5,
+            flipsNow >= 2 ? '#ffe08a' : stanceColor,
+            14,
+          );
+        }
+
+        // Award live spin / corkscrew milestones every 180° of manual yaw spin!
+        const halfSpinsNow = Math.floor(Math.abs(this.accumSpinRad) / Math.PI);
+        if (halfSpinsNow > this.completedHalfSpins) {
+          this.completedHalfSpins = halfSpinsNow;
+          const deg = halfSpinsNow * 180;
+          const isCork = Math.abs(this.accumPitchRad) > 1.2 || moveF !== 0;
+          const spinLabel = isCork ? `CORKSCREW ${deg}°` : `AIR ${deg}° SPIN`;
+          this.lastTrickInput = this.accumSpinRad > 0 ? `A ${deg}°` : `D ${deg}°`;
+          this.addTrick(spinLabel, 175 + halfSpinsNow * 65, 'gear');
+          this.cb.onEmitSparks?.(
+            this.position.x,
+            this.position.y + 0.5,
+            this.position.z,
+            12 + halfSpinsNow * 3,
+            deg >= 540 ? '#ffe08a' : stanceColor,
+            12,
+          );
+        }
+
+        // Update crisp live HUD rotation label
+        const pitchDeg = Math.round((Math.abs(this.accumPitchRad) * 180) / Math.PI);
+        const spinDeg = Math.round((Math.abs(this.accumSpinRad) * 180) / Math.PI);
+        if (moveF !== 0 && moveR !== 0) {
+          this.activeRotationLabel = `CORKSCREW ${Math.max(pitchDeg, spinDeg)}°`;
+        } else if (moveF > 0) {
+          this.activeRotationLabel = `FRONTFLIP ${pitchDeg}°`;
+        } else if (moveF < 0) {
+          this.activeRotationLabel = `BACKFLIP ${pitchDeg}°`;
+        } else if (moveR !== 0) {
+          this.activeRotationLabel = `SPIN ${spinDeg}°`;
+        } else {
+          this.activeRotationLabel = 'GLIDE TRICK MODE';
+        }
+
+        // Gentle aerodynamic coast in Trick Glide Mode (no sudden air-steering fighting your flips)
+        this.velocity.x = THREE.MathUtils.damp(this.velocity.x, this.velocity.x * 0.992, 0.55, safeDt);
+        this.velocity.z = THREE.MathUtils.damp(this.velocity.z, this.velocity.z * 0.992, 0.55, safeDt);
         this.carveLean = THREE.MathUtils.damp(this.carveLean, 0, 8, safeDt);
+      } else {
+        // Not holding Space in air: smoothly level manual flip/roll angles back to upright!
+        const shortestPitch = Math.atan2(Math.sin(this.manualPitch), Math.cos(this.manualPitch));
+        const shortestSpin = Math.atan2(Math.sin(this.manualSpin), Math.cos(this.manualSpin));
+        const levelDamp = this.onGround ? 18.0 : 9.5;
+        this.manualPitch = THREE.MathUtils.damp(shortestPitch, 0, levelDamp, safeDt);
+        this.manualSpin = THREE.MathUtils.damp(shortestSpin, 0, levelDamp, safeDt);
+        this.manualRoll = THREE.MathUtils.damp(this.manualRoll, 0, levelDamp, safeDt);
+        this.activeRotationLabel =
+          !this.onGround && Math.abs(shortestPitch) > 0.35 ? 'LEVELING FOR LANDING' : '';
+
+        _forward.set(-Math.sin(this.yaw), 0, -Math.cos(this.yaw));
+        _right.set(Math.cos(this.yaw), 0, -Math.sin(this.yaw));
+        _move.set(0, 0, 0).addScaledVector(_forward, moveF).addScaledVector(_right, moveR);
+
+        const isMoving = _move.lengthSq() > 0.001 && this.bailStumbleTimer <= 0;
+        // Asymmetric tuning: Zeferra inline skates accelerate faster & hit higher carve speed;
+        // Dante skateboard pumps smoothly with higher pop ollies!
+        const baseSpeed = isSkates ? 18.5 : 16.5;
+        const boostSpeed = isSkates ? 34.0 : 30.5;
+        const targetSpeed = boost ? boostSpeed : baseSpeed;
+        const accelDamp = this.onGround ? (isSkates ? 9.5 : 6.4) : 4.6;
+        const coastDamp = this.onGround ? (isSkates ? 4.5 : 2.8) : 0.72;
+
+        if (isMoving) {
+          _move.normalize();
+          this.velocity.x = THREE.MathUtils.damp(this.velocity.x, _move.x * targetSpeed, accelDamp, safeDt);
+          this.velocity.z = THREE.MathUtils.damp(this.velocity.z, _move.z * targetSpeed, accelDamp, safeDt);
+          const moveYaw = Math.atan2(-_move.x, -_move.z);
+          const diff = Math.atan2(Math.sin(moveYaw - this.avatarYaw), Math.cos(moveYaw - this.avatarYaw));
+          this.avatarYaw += diff * (1 - Math.exp(-(isSkates ? 13.5 : 9.5) * safeDt));
+          this.carveLean = THREE.MathUtils.damp(this.carveLean, clamp(diff * 0.9, -0.42, 0.42), 9, safeDt);
+        } else {
+          this.velocity.x = THREE.MathUtils.damp(this.velocity.x, 0, coastDamp, safeDt);
+          this.velocity.z = THREE.MathUtils.damp(this.velocity.z, 0, coastDamp, safeDt);
+          this.carveLean = THREE.MathUtils.damp(this.carveLean, 0, 8, safeDt);
+        }
+
+        // Mark APPROACH & RECOVER words in the Movement Sentence when carving at speed on ground!
+        const gSpd = Math.hypot(this.velocity.x, this.velocity.z);
+        if (this.onGround && gSpd > 10.5) {
+          this.markSentenceWord('approach');
+          if (this.sentenceSteps.land) {
+            this.markSentenceWord('recover');
+          }
+        }
       }
 
-      // Coyote-time & buffered Ollie / Jump!
+      // Spec §5: Coyote-time (0.115s) & Jump Input Buffer (0.125s) Ollie!
       if (this.onGround) {
-        this.coyoteTimer = 0.11;
+        this.coyoteTimer = TRAVERSAL_TUNING.coyoteTimeSec;
       }
-      if (this.jumpBufferTimer > 0 && this.coyoteTimer > 0) {
+      if (this.jumpBufferTimer > 0 && this.coyoteTimer > 0 && this.bailStumbleTimer <= 0) {
         this.jumpBufferTimer = 0;
         this.coyoteTimer = 0;
         this.onGround = false;
-        this.velocity.y = isSkates ? 13.8 : 15.2; // Dante's Energy Skateboard pops higher!
+        this.accumPitchRad = 0;
+        this.accumSpinRad = 0;
+        this.completedFlips = 0;
+        this.completedHalfSpins = 0;
+        this.markSentenceWord('launch');
+        this.velocity.y = isSkates ? 14.5 : 15.8;
         this.cb.onOlliePop?.(isSkates);
         if (Math.hypot(this.velocity.x, this.velocity.z) > 10) {
           this.cb.onEmitSparks?.(this.position.x, this.position.y + 0.15, this.position.z, 8, stanceColor, 9);
         }
       }
 
-      // Mid-air Kickflips / Grabs / Spins (E key) OR Snap onto nearby Grind Rail!
+      // Spec §6: Generous Guide Snap (Rails, Ledges, Overhead Wires, Pole-Top Perches) + Transfer & Layer Scoring!
       if (!this.inMyceliumRave && this.railRegrabCooldown <= 0) {
-        const snapRadius = this.trickBufferTimer > 0 ? 3.5 : !this.onGround && this.velocity.y <= 3.5 ? 2.3 : 0;
+        const baseSnap = this.assists.godFlow
+          ? TRAVERSAL_TUNING.godFlowRailCaptureDist
+          : this.assists.wideGrindCapture
+            ? TRAVERSAL_TUNING.wideRailCaptureDist
+            : TRAVERSAL_TUNING.baseRailCaptureDist;
+        const snapRadius =
+          this.trickBufferTimer > 0
+            ? baseSnap + 0.9
+            : !this.onGround && this.velocity.y <= 5.5
+              ? baseSnap
+              : 0;
         if (snapRadius > 0) {
-          const hit = trickPark.findNearestRail(this.position, snapRadius);
+          const excludeIdx = !this.touchedGroundSinceGuide && this.railRegrabCooldown > -0.2 ? -1 : -1;
+          const hit = trickPark.findNearestRail(this.position, snapRadius, excludeIdx);
           if (hit) {
+            const isTransfer =
+              !this.touchedGroundSinceGuide &&
+              this.lastGuideRailIdx >= 0 &&
+              this.lastGuideRailIdx !== hit.railIndex;
+            const prevLayer = this.currentLayer;
+            const nextLayer = hit.rail.layer;
+            const layerDelta = nextLayer - prevLayer;
+
             this.grindingRailIdx = hit.railIndex;
             this.grindDist = hit.distAlong;
+            this.currentLayer = nextLayer;
+            this.activeSurfaceClass = hit.rail.surfaceClass;
             const dot = this.velocity.x * hit.tangent.x + this.velocity.z * hit.tangent.z;
             this.grindDir = dot >= -0.05 ? 1 : -1;
-            this.grindSpeed = Math.max(isSkates ? 27 : 24, Math.hypot(this.velocity.x, this.velocity.z) * 1.15);
+            this.grindSpeed = Math.max(
+              isSkates ? 27.5 : 24.5,
+              Math.hypot(this.velocity.x, this.velocity.z) * 1.15,
+            );
             this.grindTrickTimer = 0;
             this.trickBufferTimer = 0;
             this.onGround = false;
+            this.manualPitch = 0;
+            this.manualRoll = 0;
             this.position.set(hit.point.x, hit.point.y + 0.14, hit.point.z);
             this.cb.onRailSnap?.();
-            this.addTrick(isSkates ? 'SOUL GRIND' : '50-50 GRIND', 180);
-            this.cb.onEmitSparks?.(hit.point.x, hit.point.y, hit.point.z, 18, hit.rail.color, 13);
+            this.markSentenceWord('grind');
+
+            if (isTransfer) {
+              // Spec §6 & §7: True Rail-to-Rail Transfer steps up combo multiplier!
+              this.transferChainCount += 1;
+              this.comboMultiplier = Math.min(8, this.comboMultiplier + 1);
+              this.markSentenceWord('transfer');
+              const transferTitle =
+                hit.rail.surfaceClass === 'wire'
+                  ? 'SKY WIRE TRANSFER'
+                  : hit.rail.surfaceClass === 'pole_bar'
+                    ? 'POLE-TOP TRANSFER'
+                    : 'RAIL TRANSFER';
+              this.addTrick(transferTitle, TRAVERSAL_TUNING.transferBonusPts, 'gear');
+              this.cb.onEmitSparks?.(hit.point.x, hit.point.y, hit.point.z, 26, '#ffe08a', 16);
+            } else {
+              const entryLabel =
+                hit.rail.surfaceClass === 'wire'
+                  ? 'OVERHEAD WIRE GRIND'
+                  : hit.rail.surfaceClass === 'pole_bar'
+                    ? 'POLE-TOP PERCH'
+                    : hit.rail.surfaceClass === 'ledge'
+                      ? 'UNDERPASS LEDGE GRIND'
+                      : isSkates
+                        ? 'SOUL GRIND'
+                        : '50-50 GRIND';
+              const entryPts =
+                hit.rail.surfaceClass === 'wire'
+                  ? TRAVERSAL_TUNING.wireGrindBonusPts
+                  : hit.rail.surfaceClass === 'pole_bar'
+                    ? TRAVERSAL_TUNING.polePerchBonusPts
+                    : 185;
+              this.addTrick(entryLabel, entryPts, 'gear');
+              this.cb.onEmitSparks?.(hit.point.x, hit.point.y, hit.point.z, 18, hit.rail.color, 13);
+            }
+
+            // Spec §4: Clean Layer Change is a scored event!
+            if (Math.abs(layerDelta) >= 1 && !this.touchedGroundSinceGuide) {
+              this.addTrick(
+                layerDelta > 0
+                  ? `UP-TRANSFER · ${LAYER_LABELS[nextLayer]}`
+                  : `DROP-TRANSFER · ${LAYER_LABELS[nextLayer]}`,
+                TRAVERSAL_TUNING.layerChangeBonusPts,
+                'gear',
+              );
+            }
+
+            this.lastGuideRailIdx = hit.railIndex;
+            this.lastGuideLayer = nextLayer;
+            this.touchedGroundSinceGuide = false;
           }
         }
       }
@@ -1425,7 +2220,7 @@ export class WorldPlayer {
         const pool = isSkates ? ZEFERRA_AIR_TIERS[tier] : DANTE_AIR_TIERS[tier];
         const spec = pool[this.trickCycleIdx++ % pool.length];
         this.startFighterFlip(spec);
-        this.velocity.y = Math.max(this.velocity.y, 4.4 + tier * 0.65); // Stylish escalating air hang-time pop!
+        this.velocity.y = Math.max(this.velocity.y, 4.4 + tier * 0.65);
         this.addTrick(spec.label, spec.points, 'gear');
         this.cb.onEmitSparks?.(
           this.position.x,
@@ -1437,10 +2232,21 @@ export class WorldPlayer {
         );
       }
 
-      // Gravity & Wind-Glide
+      // Spec §5: 3-Phase JSRF Float Jump Gravity (0.85x rise, 0.58x apex float, 1.15x crisp fall) + Space-Hold Glide
       const holdingJump = this.keys.has('Space');
       this.isGliding = !this.onGround && this.velocity.y < -1.0 && holdingJump;
-      const gravity = this.isGliding ? -5.0 : -29.0;
+      let gravity: number;
+      if (this.isGliding) {
+        gravity = -5.0;
+      } else if (this.velocity.y > TRAVERSAL_TUNING.apexVelBand) {
+        gravity = -TRAVERSAL_TUNING.baseGravity * TRAVERSAL_TUNING.riseGravityMult;
+      } else if (Math.abs(this.velocity.y) <= TRAVERSAL_TUNING.apexVelBand) {
+        gravity = -TRAVERSAL_TUNING.baseGravity * TRAVERSAL_TUNING.apexFloatGravityMult;
+      } else {
+        gravity = -TRAVERSAL_TUNING.baseGravity * TRAVERSAL_TUNING.fallGravityMult;
+      }
+
+      this.prevYForVehicle = this.position.y;
       this.velocity.y += gravity * safeDt;
       if (this.isGliding && this.velocity.y < -3.4) this.velocity.y = -3.4;
 
@@ -1448,21 +2254,80 @@ export class WorldPlayer {
       this.position.y += this.velocity.y * safeDt;
       this.position.z += this.velocity.z * safeDt;
 
-      // Check Wall-Ride entry when airborne at speed near any Wall-Ride billboard!
+      // Spec §3.6 & US-6.3: Moving Street Vehicle Roof Bounce (Land) vs. Head-on Body Block!
+      if (!this.inMyceliumRave && this.vehicleBounceCooldown <= 0) {
+        const vehHit = trickPark.checkVehicleInteraction(
+          this.position,
+          this.prevYForVehicle,
+          this.velocity.y,
+          this.assists.vehicleRoofBounce || this.assists.godFlow,
+        );
+        if (vehHit) {
+          if (vehHit.kind === 'roof_bounce') {
+            this.vehicleBounceCooldown = 0.32;
+            this.position.y = vehHit.topY + 0.1;
+            const curH = Math.hypot(this.velocity.x, this.velocity.z);
+            if (curH < 16) {
+              this.velocity.x += vehHit.vx * 0.45;
+              this.velocity.z += vehHit.vz * 0.45;
+            }
+            this.velocity.y = 16.6;
+            this.onGround = false;
+            this.manualPitch = 0;
+            this.manualRoll = 0;
+            this.markSentenceWord('land');
+            this.markSentenceWord('launch');
+            this.comboGraceTimer = this.getActiveGraceMax();
+            this.addTrick('VEHICLE ROOF BOUNCE', TRAVERSAL_TUNING.vehicleRoofBouncePts, 'gear');
+            this.cb.onVehicleBounce?.(vehHit.label);
+            this.cb.onEmitSparks?.(this.position.x, vehHit.topY + 0.1, this.position.z, 20, '#7eeeff', 15);
+          } else {
+            this.vehicleBounceCooldown = 0.55;
+            if (this.assists.godFlow) {
+              // God Flow effortless roof-vault over street traffic
+              this.position.y = vehHit.topY + 0.2;
+              this.velocity.y = 15.0;
+              this.onGround = false;
+              this.addTrick('GOD FLOW VAULT', 220, 'gear');
+              this.cb.onVehicleBounce?.(vehHit.label);
+            } else {
+              this.position.x += vehHit.normalX * 1.4;
+              this.position.z += vehHit.normalZ * 1.4;
+              this.velocity.x = vehHit.normalX * 10;
+              this.velocity.z = vehHit.normalZ * 10;
+              this.triggerBail('landing');
+            }
+          }
+        }
+      }
+
+      // Check Wall-Ride entry when airborne at speed near any Multi-Role Billboard!
       const horizSpd = Math.hypot(this.velocity.x, this.velocity.z);
       if (!this.inMyceliumRave && !this.onGround && this.wallRegrabCooldown <= 0 && horizSpd > 8.5) {
-        const wallHit = trickPark.findWallRideSurface(this.position, 1.9);
+        const wallHit = trickPark.findWallRideSurface(this.position, this.assists.wideGrindCapture ? 2.45 : 1.9);
         if (wallHit) {
+          const isTransferFromGuide = !this.touchedGroundSinceGuide && this.lastGuideRailIdx >= 0;
           this.wallRiding = true;
           this.wallRideTimer = 0;
           this.wallSurfaceId = wallHit.surfaceId;
           this.wallNormal.copy(wallHit.normal);
           this.wallTangent.copy(wallHit.tangent);
           this.wallColor = wallHit.color;
+          this.currentLayer = wallHit.layer;
           const tanDot = this.velocity.x * wallHit.tangent.x + this.velocity.z * wallHit.tangent.z;
           this.wallMoveSign = tanDot >= 0 ? 1 : -1;
           this.position.copy(wallHit.point);
-          this.addTrick('WALL RIDE', 190);
+          this.markSentenceWord('grind');
+          if (isTransferFromGuide) {
+            this.transferChainCount += 1;
+            this.comboMultiplier = Math.min(8, this.comboMultiplier + 1);
+            this.markSentenceWord('transfer');
+            this.addTrick('BILLBOARD WALL TRANSFER', TRAVERSAL_TUNING.transferBonusPts, 'gear');
+          } else {
+            this.addTrick('BILLBOARD WALL RIDE', 195);
+          }
+          this.touchedGroundSinceGuide = false;
+          this.lastGuideRailIdx = -2; // Mark wall-ride as a transfer source
           this.cb.onRailSnap?.();
         }
       }
@@ -1514,31 +2379,128 @@ export class WorldPlayer {
           this.velocity.y = ramp.launchVy;
           this.velocity.z = ramp.launchVz;
           this.onGround = false;
-          this.addTrick('RAMP LAUNCH', 175);
+          this.markSentenceWord('launch');
+          this.addTrick('RAMP LAUNCH', 185);
           this.cb.onOlliePop?.(isSkates);
           this.cb.onEmitSparks?.(this.position.x, this.position.y + 0.3, this.position.z, 16, stanceColor, 14);
         }
       }
 
       if (this.position.y <= supportY) {
+        const wasAirborne = !this.onGround;
         this.position.y = supportY;
         this.velocity.y = 0;
         this.onGround = true;
         this.isGliding = false;
+        this.trickModeActive = false;
+        this.trickModeContext = 'none';
+        this.activeRotationLabel = '';
+        this.activeSurfaceClass = null;
         this.rideState = this.isDancing ? 'dancing' : 'skating';
+
+        if (wasAirborne) {
+          this.touchedGroundSinceGuide = true;
+          this.lastGuideRailIdx = -1;
+
+          // Spec §6: Clean (<30°) vs Sketchy (30–60°) vs Bail (>60° or mid-flip) Landing Grading!
+          const pitchErr = Math.abs(Math.atan2(Math.sin(this.manualPitch), Math.cos(this.manualPitch)));
+          const rollErr = Math.abs(Math.atan2(Math.sin(this.manualRoll), Math.cos(this.manualRoll)));
+          const landSpd = Math.hypot(this.velocity.x, this.velocity.z);
+
+          let yawAlignDeg = 0;
+          if (landSpd > 6.5) {
+            const velYaw = Math.atan2(-this.velocity.x, -this.velocity.z);
+            const yawDiff = Math.abs(
+              Math.atan2(Math.sin(velYaw - this.avatarYaw), Math.cos(velYaw - this.avatarYaw)),
+            );
+            yawAlignDeg = (yawDiff * 180) / Math.PI;
+          }
+
+          if (!this.assists.godFlow && (pitchErr > 0.88 || rollErr > 1.05)) {
+            this.triggerBail('landing');
+          } else if (
+            !this.assists.godFlow &&
+            landSpd > 15.5 &&
+            yawAlignDeg > TRAVERSAL_TUNING.sketchyLandingDeg &&
+            pitchErr > 0.35
+          ) {
+            this.triggerBail('landing');
+          } else if (
+            !this.assists.godFlow &&
+            landSpd > 8.0 &&
+            (yawAlignDeg > TRAVERSAL_TUNING.cleanLandingDeg || pitchErr > 0.42)
+          ) {
+            // Sketchy landing: keeps 72% speed, longer crouch, trims combo grace
+            this.velocity.x *= TRAVERSAL_TUNING.sketchySpeedRetention;
+            this.velocity.z *= TRAVERSAL_TUNING.sketchySpeedRetention;
+            this.landingCrouchTimer = 0.34;
+            this.lastLandingGrade = 'sketchy';
+            this.landingGradeTimer = 1.25;
+            this.comboGraceTimer = Math.min(this.comboGraceTimer, this.getActiveGraceMax() * 0.62);
+            this.markSentenceWord('land');
+            this.cb.onLandingGrade?.('sketchy');
+            this.manualPitch = 0;
+            this.manualSpin = 0;
+            this.manualRoll = 0;
+            this.accumPitchRad = 0;
+            this.accumSpinRad = 0;
+            this.completedFlips = 0;
+            this.completedHalfSpins = 0;
+          } else {
+            // Clean landing: 100% speed preserved, short crisp crouch, quiet confirmation tick!
+            this.landingCrouchTimer = 0.2;
+            this.lastLandingGrade = 'clean';
+            this.landingGradeTimer = 1.25;
+            this.comboGraceTimer = this.getActiveGraceMax();
+            this.markSentenceWord('land');
+            if (landSpd > 9.5) this.markSentenceWord('recover');
+            this.cb.onLandingGrade?.('clean');
+            this.manualPitch = 0;
+            this.manualSpin = 0;
+            this.manualRoll = 0;
+            this.accumPitchRad = 0;
+            this.accumSpinRad = 0;
+            this.completedFlips = 0;
+            this.completedHalfSpins = 0;
+          }
+        }
       } else if (this.position.y > supportY + 0.45) {
         this.onGround = false;
         this.rideState = 'airborne';
       }
 
-      // Bank pending trick combo after short landing grace window (allows chaining ramps/rails!)
-      if (this.onGround && this.pendingComboPoints > 0) {
+      // Bank pending trick combo after ground grace window (paused in air/grind/God Flow!)
+      if (this.onGround && this.pendingComboPoints > 0 && !this.assists.godFlow) {
         this.comboGraceTimer -= safeDt;
         if (this.comboGraceTimer <= 0) {
+          this.transferChainCount = 0;
           this.bankCombo();
         }
       }
     }
+
+    // Update live Vertical Layer classification (L0 Street -> L4 Rooftop + L2 Underpass)
+    const groundFloor = this.getSurfaceOrCavernFloorY(this.position.x, this.position.z);
+    const heightAboveTerrain = Math.max(0, this.position.y - groundFloor);
+    if (this.grindingRailIdx < 0 && !this.wallRiding) {
+      const inUnderpass = !this.inMyceliumRave && trickPark.isInUnderpass(this.position);
+      this.currentLayer = inferVerticalLayer(heightAboveTerrain, inUnderpass);
+    }
+
+    // Spec §7: Update Next-Guide Line Preview Tint in 3D space (zero allocations!)
+    const fwdLookX = -Math.sin(this.avatarYaw);
+    const fwdLookZ = -Math.cos(this.avatarYaw);
+    const showLinePreview =
+      this.assists.linePreviewTint &&
+      !this.inMyceliumRave &&
+      (!this.onGround || this.grindingRailIdx >= 0 || this.wallRiding || Math.hypot(this.velocity.x, this.velocity.z) > 12);
+    trickPark.updateLinePreview(
+      this.position,
+      fwdLookX,
+      fwdLookZ,
+      this.grindingRailIdx,
+      showLinePreview,
+    );
 
     // Update parked hover bike idle visuals
     const bikeGround = Math.max(groundHeightAt(this.bikePos.x, this.bikePos.z), WATER_LEVEL);
@@ -1552,25 +2514,28 @@ export class WorldPlayer {
     // Update active fighter animation (Skate 3 vs JSRF vs Dance Mode)
     const horizSpeed = Math.hypot(this.velocity.x, this.velocity.z);
     this.speedKmh = Math.round(horizSpeed * 3.6);
-    const groundFloor = this.getSurfaceOrCavernFloorY(this.position.x, this.position.z);
-    this.altitude = Math.max(0, Math.round(this.position.y - groundFloor));
+    this.altitude = Math.round(heightAboveTerrain);
 
     this.updateFighterAnimation(safeDt, elapsed, horizSpeed, boost, ravePulse);
 
-    // Dynamic kinetic FOV (widens smoothly on high-speed grinds, rail boost launches & skate boosts!)
-    const speedFovTarget =
-      this.railBoostTimer > 0
-        ? 67
+    // Spec §7 & §8: Dynamic Speed FOV (+8.5° at top speed/grinds, toggleable in Assists)
+    const speedFovTarget = !this.assists.dynamicSpeedFov
+      ? TRAVERSAL_TUNING.baseFovDeg
+      : this.railBoostTimer > 0
+        ? TRAVERSAL_TUNING.baseFovDeg + TRAVERSAL_TUNING.maxSpeedFovBonusDeg
         : this.rideState === 'grinding' || this.rideState === 'wallriding'
-          ? 64
-          : 56 + clamp((horizSpeed - 15) * 0.42, 0, 9);
+          ? TRAVERSAL_TUNING.baseFovDeg + 6.5
+          : TRAVERSAL_TUNING.baseFovDeg +
+            clamp((horizSpeed - 12) * 0.42, 0, TRAVERSAL_TUNING.maxSpeedFovBonusDeg);
     this.currentFov = THREE.MathUtils.damp(this.currentFov, speedFovTarget, 6.5, safeDt);
     if (Math.abs(camera.fov - this.currentFov) > 0.05) {
       camera.fov = this.currentFov;
       camera.updateProjectionMatrix();
     }
 
-    // Soft Boss Lock-On yaw tracking when active and player isn't dragging mouse
+    // Camera Yaw Tracking:
+    // - In Enemy Lock-On mode: orient smoothly toward the locked target.
+    // - Otherwise: rotate smoothly behind the character's head so the camera turns with the character!
     if (this.bossLockTarget && !this.dragging) {
       const ldx = this.bossLockTarget.x - this.position.x;
       const ldz = this.bossLockTarget.z - this.position.z;
@@ -1579,21 +2544,37 @@ export class WorldPlayer {
         const diff = Math.atan2(Math.sin(lockYaw - this.yaw), Math.cos(lockYaw - this.yaw));
         this.yaw += diff * (1 - Math.exp(-5.5 * safeDt));
       }
+    } else if (!this.bossLockTarget && !this.dragging && !this.transition.active && !this.isDancing) {
+      const onRailOrWall = this.rideState === 'grinding' || this.wallRiding;
+      if (onRailOrWall || (this.manualOrbitCooldown <= 0 && moveF >= 0)) {
+        if (onRailOrWall) this.manualOrbitCooldown = 0;
+        const diff = Math.atan2(
+          Math.sin(this.avatarYaw - this.yaw),
+          Math.cos(this.avatarYaw - this.yaw),
+        );
+        const followRate = onRailOrWall
+          ? 8.5
+          : moveR !== 0
+            ? 5.2
+            : 6.4;
+        this.yaw += diff * (1 - Math.exp(-followRate * safeDt));
+      }
     }
 
-    // Smooth damped chase camera
+    // Spec §8: Readability-First Chase Camera (Speed-scaled 5–10m Look-Ahead + L3/L4 Vertical Drop Look-Down)
     this.cameraDistance = THREE.MathUtils.damp(this.cameraDistance, this.targetCameraDistance, 7, safeDt);
     const horiz = Math.cos(this.pitch) * this.cameraDistance;
-    const vert = -Math.sin(this.pitch) * this.cameraDistance + 3.4;
+    const highLayerLift = this.currentLayer >= 3 && !this.onGround && this.velocity.y < -2 ? 1.45 : 0;
+    const vert = -Math.sin(this.pitch) * this.cameraDistance + 2.65 + highLayerLift;
     _desiredCamPos.set(
       this.position.x + Math.sin(this.yaw) * horiz,
       this.position.y + vert,
       this.position.z + Math.cos(this.yaw) * horiz,
     );
-    const camFloor = this.getSurfaceOrCavernFloorY(_desiredCamPos.x, _desiredCamPos.z) + 1.5;
+    const camFloor = this.getSurfaceOrCavernFloorY(_desiredCamPos.x, _desiredCamPos.z) + 1.4;
     if (_desiredCamPos.y < camFloor) _desiredCamPos.y = camFloor;
 
-    const camAlpha = 1 - Math.exp(-10.5 * safeDt);
+    const camAlpha = 1 - Math.exp(-12.0 * safeDt);
     this.smoothCamPos.lerp(_desiredCamPos, camAlpha);
     if (this.bossLockTarget) {
       _camTarget.set(
@@ -1602,7 +2583,20 @@ export class WorldPlayer {
         THREE.MathUtils.lerp(this.position.z, this.bossLockTarget.z, 0.34),
       );
     } else {
-      _camTarget.set(this.position.x, this.position.y + 2.1, this.position.z);
+      const lookAheadDist = THREE.MathUtils.lerp(
+        TRAVERSAL_TUNING.lookAheadMinM,
+        TRAVERSAL_TUNING.lookAheadMaxM,
+        clamp(horizSpeed / 30, 0, 1),
+      );
+      const dropTiltY =
+        this.currentLayer >= 3 && !this.onGround && this.velocity.y < -2.5
+          ? -TRAVERSAL_TUNING.highLayerDropLookDownM
+          : 0;
+      _camTarget.set(
+        this.position.x - Math.sin(this.yaw) * lookAheadDist,
+        this.position.y + 1.95 + dropTiltY,
+        this.position.z - Math.cos(this.yaw) * lookAheadDist,
+      );
     }
     this.smoothLookTarget.lerp(_camTarget, camAlpha);
 
@@ -1653,9 +2647,25 @@ export class WorldPlayer {
     rig.danceAuraRing.visible = false;
     this.danceSpinOffset = 0;
 
+    // Bail stumble animation (clear wipeout/recovery visual feedback!)
+    if (this.bailStumbleTimer > 0) {
+      const stumblePhase = this.bailStumbleTimer / 0.62;
+      rig.bodyPivot.rotation.set(
+        0.52 * stumblePhase,
+        Math.sin(stumblePhase * Math.PI * 3) * 0.45,
+        Math.sin(stumblePhase * Math.PI * 4) * 0.58,
+      );
+      rig.bodyPivot.position.y = -0.18 * stumblePhase;
+      rig.leftArm.rotation.set(-0.9, 0, 1.35);
+      rig.rightArm.rotation.set(-0.9, 0, -1.35);
+      this.avatar.rotation.set(0, this.avatarYaw, 0);
+      return;
+    }
+
     // Wall-ride dramatic 42-deg tilt away from wall
     const wallRoll = this.wallRiding ? this.wallMoveSign * 0.68 : 0;
-    const targetRoll = this.wallRiding ? wallRoll : this.carveLean;
+    const railTrickRoll = this.rideState === 'grinding' ? -this.railLeanDir * 0.42 : 0;
+    const targetRoll = this.wallRiding ? wallRoll : this.rideState === 'grinding' ? railTrickRoll : this.carveLean;
     const targetPitch =
       this.rideState === 'grinding'
         ? -0.14
@@ -1663,50 +2673,68 @@ export class WorldPlayer {
           ? 0.22
           : clamp(horizSpeed * 0.008, 0, 0.16);
 
-    rig.bodyPivot.rotation.z = THREE.MathUtils.damp(rig.bodyPivot.rotation.z, targetRoll, 11, safeDt);
-    rig.bodyPivot.rotation.x = THREE.MathUtils.damp(rig.bodyPivot.rotation.x, targetPitch, 10, safeDt);
+    const hasManualAirRotation =
+      !this.onGround &&
+      this.rideState !== 'grinding' &&
+      !this.wallRiding &&
+      (this.trickModeActive || Math.abs(this.manualPitch) > 0.02 || Math.abs(this.manualSpin) > 0.02);
+
+    if (hasManualAirRotation) {
+      // Apply real-time manual Space-Hold Trick Mode pitch/spin/roll rotations!
+      rig.bodyPivot.rotation.x = this.manualPitch;
+      rig.bodyPivot.rotation.y = this.manualSpin;
+      rig.bodyPivot.rotation.z = this.manualRoll;
+    } else {
+      rig.bodyPivot.rotation.z = THREE.MathUtils.damp(rig.bodyPivot.rotation.z, targetRoll, 11, safeDt);
+      rig.bodyPivot.rotation.x = THREE.MathUtils.damp(rig.bodyPivot.rotation.x, targetPitch, 10, safeDt);
+    }
 
     // Escalating Mid-Air / Rail Trick Animation (Kickflips -> Backflips -> 360/540 -> 720 Corkscrews & Double Backflips!)
     if (this.flipAnimTimer > 0) {
       const p = clamp(1 - this.flipAnimTimer / Math.max(0.1, this.flipDuration), 0, 1);
       const totalRad = Math.PI * 2 * this.flipTurns;
       if (this.flipStyle === 'backflip' || this.flipStyle === 'double_backflip') {
-        rig.bodyPivot.rotation.x = -p * totalRad;
-        rig.bodyPivot.rotation.y = 0;
+        rig.bodyPivot.rotation.x = (hasManualAirRotation ? this.manualPitch : 0) - p * totalRad;
+        if (!hasManualAirRotation) rig.bodyPivot.rotation.y = 0;
         rig.leftArm.rotation.set(-1.35, 0, 0.78);
         rig.rightArm.rotation.set(-1.35, 0, -0.78);
       } else if (this.flipStyle === 'corkscrew') {
-        rig.bodyPivot.rotation.x = -p * Math.PI * 2 * Math.max(1, Math.floor(this.flipTurns));
-        rig.bodyPivot.rotation.y = p * totalRad;
+        rig.bodyPivot.rotation.x =
+          (hasManualAirRotation ? this.manualPitch : 0) -
+          p * Math.PI * 2 * Math.max(1, Math.floor(this.flipTurns));
+        rig.bodyPivot.rotation.y = (hasManualAirRotation ? this.manualSpin : 0) + p * totalRad;
         rig.bodyPivot.rotation.z = Math.sin(p * Math.PI) * 0.65;
         rig.leftArm.rotation.set(-1.2, 0, 1.05);
         rig.rightArm.rotation.set(-1.2, 0, -1.05);
       } else if (this.flipStyle === 'spin' || isSkates) {
-        rig.bodyPivot.rotation.y = p * totalRad;
+        rig.bodyPivot.rotation.y = (hasManualAirRotation ? this.manualSpin : 0) + p * totalRad;
         rig.leftArm.rotation.set(-1.05, 0, 0.92);
         rig.rightArm.rotation.set(-1.05, 0, -0.92);
       } else {
-        // Dante's Energy Skateboard flips sharply beneath his boots (Kickflip / Heelflip)
-        rig.bodyPivot.rotation.y = Math.sin(p * Math.PI) * 0.55;
+        // Dante's Energy Skateboard flips sharply beneath his boots (Kickflip / Heelflip / Laser Flip)
+        if (!hasManualAirRotation) rig.bodyPivot.rotation.y = Math.sin(p * Math.PI) * 0.55;
         if (this.flipAxis === 'z') rig.boardPivot.rotation.set(0, 0, p * totalRad);
         else if (this.flipAxis === 'x') rig.boardPivot.rotation.set(p * totalRad, 0, 0);
         else rig.boardPivot.rotation.set(0, p * totalRad, 0);
         rig.boardPivot.position.y = 0.17 + Math.sin(p * Math.PI) * 0.38;
       }
     } else {
-      rig.bodyPivot.rotation.y = THREE.MathUtils.damp(
-        rig.bodyPivot.rotation.y,
-        this.rideState === 'grinding' && !isSkates ? 0.58 : 0, // Boardslide/side-stance for Dante!
-        10,
-        safeDt,
-      );
+      if (!hasManualAirRotation) {
+        rig.bodyPivot.rotation.y = THREE.MathUtils.damp(
+          rig.bodyPivot.rotation.y,
+          this.rideState === 'grinding' && !isSkates ? 0.58 : 0, // Boardslide/side-stance for Dante!
+          10,
+          safeDt,
+        );
+      }
       if (!isSkates) {
         rig.boardPivot.rotation.set(
-          0,
+          this.trickPoseTimer > 0 && this.trickPoseStyle === 'tweak' ? 0.45 : 0,
           this.rideState === 'grinding' ? 0.65 : 0,
-          0,
+          this.trickPoseTimer > 0 && this.trickPoseStyle === 'stall' ? 0.72 : 0,
         );
-        rig.boardPivot.position.y = 0.17;
+        rig.boardPivot.position.y =
+          this.trickPoseTimer > 0 && this.trickPoseStyle === 'grab' ? 0.36 : 0.17;
       }
     }
 
@@ -1718,6 +2746,23 @@ export class WorldPlayer {
       const slashSwing = Math.sin((this.attackAnimTimer / 0.24) * Math.PI) * 1.85;
       rig.rightArm.rotation.set(-1.45 - slashSwing * 0.5, 0, -0.85);
       rig.leftArm.rotation.set(-0.65, 0, 0.55);
+    } else if (this.trickPoseTimer > 0) {
+      // Expressive J/K/L/I/N Grab, Handplant, Stall & Elemental Trick Poses!
+      if (this.trickPoseStyle === 'stall') {
+        // Christ Air / Quantum Starfish wide T-pose
+        rig.leftArm.rotation.set(-0.1, 0, 1.55);
+        rig.rightArm.rotation.set(-0.1, 0, -1.55);
+      } else if (this.trickPoseStyle === 'grab') {
+        rig.leftArm.rotation.set(0.95, 0, 0.35);
+        rig.rightArm.rotation.set(-1.25, 0, -0.95);
+      } else if (this.trickPoseStyle === 'handplant') {
+        rig.leftArm.rotation.set(-2.55, 0, 0.28);
+        rig.rightArm.rotation.set(0.85, 0, -0.65);
+      } else {
+        rig.leftArm.rotation.set(-1.15, 0, 1.15);
+        rig.rightArm.rotation.set(-1.15, 0, -1.15);
+      }
+      rig.bodyPivot.position.y = 0.16;
     } else if (this.rideState === 'grinding') {
       // Wide balance-arms grind pose!
       const bal = Math.sin(elapsed * 7.5) * 0.22;
@@ -1918,20 +2963,27 @@ export class WorldPlayer {
         const diff = Math.atan2(Math.sin(lockYaw - this.yaw), Math.cos(lockYaw - this.yaw));
         this.yaw += diff * (1 - Math.exp(-4.2 * safeDt));
       }
+    } else if (!this.bossLockTarget && !this.dragging && !this.transition.active && this.manualOrbitCooldown <= 0 && moveF >= 0) {
+      const diff = Math.atan2(
+        Math.sin(this.bikeYaw - this.yaw),
+        Math.cos(this.bikeYaw - this.yaw),
+      );
+      const bikeFollowRate = isMovingHoriz ? 6.0 : 4.5;
+      this.yaw += diff * (1 - Math.exp(-bikeFollowRate * safeDt));
     }
 
-    const desiredDist = this.targetCameraDistance + 3.2 + (sprint && horizSpeed > 28 ? 3.4 : 0);
+    const desiredDist = this.targetCameraDistance + 2.0 + (sprint && horizSpeed > 28 ? 3.2 : 0);
     this.cameraDistance = THREE.MathUtils.damp(this.cameraDistance, desiredDist, 6.5, safeDt);
     const horiz = Math.cos(this.pitch) * this.cameraDistance;
-    const vert = -Math.sin(this.pitch) * this.cameraDistance + 3.8;
+    const vert = -Math.sin(this.pitch) * this.cameraDistance + 3.0;
     _desiredCamPos.set(
       this.bikePos.x + Math.sin(this.yaw) * horiz,
       this.bikePos.y + vert,
       this.bikePos.z + Math.cos(this.yaw) * horiz,
     );
-    const camFloor = Math.max(groundHeightAt(_desiredCamPos.x, _desiredCamPos.z), WATER_LEVEL) + 1.6;
+    const camFloor = Math.max(groundHeightAt(_desiredCamPos.x, _desiredCamPos.z), WATER_LEVEL) + 1.5;
     if (_desiredCamPos.y < camFloor) _desiredCamPos.y = camFloor;
-    const camAlpha = 1 - Math.exp(-9.0 * safeDt);
+    const camAlpha = 1 - Math.exp(-10.5 * safeDt);
     this.smoothCamPos.lerp(_desiredCamPos, camAlpha);
     if (this.bossLockTarget) {
       _camTarget.set(
@@ -1940,7 +2992,11 @@ export class WorldPlayer {
         THREE.MathUtils.lerp(this.bikePos.z, this.bossLockTarget.z, 0.28),
       );
     } else {
-      _camTarget.set(this.bikePos.x, this.bikePos.y + 2.2, this.bikePos.z);
+      _camTarget.set(
+        this.bikePos.x - Math.sin(this.yaw) * 6.0,
+        this.bikePos.y + 2.15,
+        this.bikePos.z - Math.cos(this.yaw) * 6.0,
+      );
     }
     this.smoothLookTarget.lerp(_camTarget, camAlpha);
 

@@ -1,3 +1,10 @@
+import {
+  GuideSurfaceClass,
+  LandingGrade,
+  MovementSentenceWord,
+  VerticalLayer,
+} from './traversalTuning';
+
 export type CharacterId = 'dante' | 'zeferra';
 
 export type DanteElementId = 'fire_ai' | 'water_nano';
@@ -462,6 +469,28 @@ export interface CombatHudSnapshot {
   currentTrickLabel: string;
   trickFeed: string[];
   comboBankedFlash: number;
+  // Space-Hold Trick Mode, Rotation & Bail telemetry
+  trickModeActive: boolean;
+  trickModeContext: 'none' | 'air' | 'rail';
+  activeRotationLabel: string;
+  lastTrickInput: string;
+  bailFlash: number;
+  bailMessage: string;
+  incomingProjectile: {
+    distanceM: number;
+    parryReady: boolean;
+  } | null;
+  // Traversal City Dev Spec: L0-L4 Layering, Movement Sentence, Landings & God Flow
+  currentLayer: VerticalLayer;
+  currentLayerLabel: string;
+  sentenceSteps: Record<MovementSentenceWord, boolean>;
+  sentenceCompletedCount: number;
+  sentenceFlashBanner: string;
+  lastLandingGrade: LandingGrade | null;
+  landingGradeTimer: number;
+  transferChainCount: number;
+  activeSurfaceClass: GuideSurfaceClass | null;
+  godFlowActive: boolean;
   // Canon 3-person squad & Team Combo Pulse state
   squadName: string;
   squadMembers: SquadMemberHudInfo[];

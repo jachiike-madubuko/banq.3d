@@ -50,6 +50,13 @@ import {
 } from './regions/regionalSanctuaries';
 import { groundHeightAt, regionAt } from './terrain';
 import { createProceduralTextures, ProceduralTextures } from './textures';
+import {
+  DEFAULT_TRAVERSAL_ASSISTS,
+  LAYER_LABELS,
+  loadTraversalAssists,
+  saveTraversalAssists,
+  TraversalAssistsState,
+} from './traversalTuning';
 import { WorldTrickPark } from './trickPark';
 import { WorldWater } from './water';
 
@@ -94,6 +101,7 @@ export interface HudSnapshot {
   npcDialog: ActiveNpcDialog | null;
   progression: ProgressionHudSnapshot;
   storyMode: StoryModeHudSnapshot;
+  assists: TraversalAssistsState;
   combat: CombatHudSnapshot;
 }
 
@@ -215,6 +223,7 @@ export class BanqWorldEngine {
   private fusionBannerTimer = 0;
   private lastRegion: RegionId = 'colosseum';
   private activeNpcDialog: ActiveNpcDialog | null = null;
+  private assists: TraversalAssistsState = loadTraversalAssists();
 
   constructor(
     container: HTMLElement,
@@ -372,8 +381,23 @@ export class BanqWorldEngine {
         },
         onOlliePop: (isSkates) => this.audio.playOlliePop(isSkates),
         onRailSnap: () => this.audio.playRailSnap(),
-        onGrindSpark: (p) => this.audio.playGrindSpark(p),
+        onGrindSpark: (p, surfaceClass) => this.audio.playGrindSpark(p, surfaceClass),
         onWallJump: () => this.audio.playWallJump(),
+        onLandingGrade: (grade) => {
+          if (grade === 'clean' || grade === 'sketchy') {
+            this.audio.playLandingConfirm(grade);
+          }
+          this.pushHudSnapshot();
+        },
+        onSentenceComplete: () => {
+          this.audio.playSentenceComplete();
+          this.grantXp(45);
+          this.pushHudSnapshot();
+        },
+        onVehicleBounce: () => {
+          this.audio.playVehicleRoofBounce();
+          this.pushHudSnapshot();
+        },
         onRailOrWallBoost: () => {
           const b = this.getBonuses();
           this.skillCooldown = Math.max(0, this.skillCooldown - 1.15 * b.railChargeMult);
@@ -410,6 +434,7 @@ export class BanqWorldEngine {
         },
       },
     );
+    this.player.assists = { ...this.assists };
     this.player.inputEnabled = false; // Enabled when leaving Title Screen
     this.scene.add(this.player.avatar);
     this.surfaceRoot.add(this.player.hoverBike.root);
@@ -589,6 +614,10 @@ export class BanqWorldEngine {
       this.audio.playTrickChime(2);
       this.pushHudSnapshot();
     }
+  }
+
+  public isTrickModeActive(): boolean {
+    return this.player.isTrickModeInputCaptured() || this.player.trickModeActive;
   }
 
   // ===========================================================================
@@ -1055,7 +1084,13 @@ export class BanqWorldEngine {
       const scaledDmg = Math.max(1, Math.round(ev.playerDamageTaken * b.damageTakenScale));
       this.hp = Math.max(0, this.hp - scaledDmg);
       this.player.invulnTimer = Math.max(this.player.invulnTimer, 0.55);
-      this.player.breakCombo();
+      const isAirborne =
+        !this.player.onGround && !this.player.ridingBike && this.player.rideState === 'airborne';
+      if (isAirborne) {
+        this.player.triggerBail('midair_hit');
+      } else {
+        this.player.breakCombo();
+      }
       this.audio.playPlayerHurt();
       if (this.hp <= 0) {
         if (this.combat.trialActive || this.combat.bossDuelActive) {
@@ -1410,6 +1445,7 @@ export class BanqWorldEngine {
       npcDialog: this.activeNpcDialog,
       progression: this.progression.getSnapshot(this.player.activeCharacter),
       storyMode: this.story.getSnapshot(),
+      assists: { ...this.assists },
       combat: {
         shellMode: this.shellMode,
         activeCharacter: this.player.activeCharacter,
@@ -1441,6 +1477,27 @@ export class BanqWorldEngine {
         currentTrickLabel: this.player.currentTrickLabel,
         trickFeed: this.player.trickFeed,
         comboBankedFlash: this.player.comboBankedFlash,
+        trickModeActive: this.player.trickModeActive,
+        trickModeContext: this.player.trickModeContext,
+        activeRotationLabel: this.player.activeRotationLabel,
+        lastTrickInput: this.player.lastTrickInput,
+        bailFlash: this.player.bailFlash,
+        bailMessage: this.player.bailMessage,
+        currentLayer: this.player.currentLayer,
+        currentLayerLabel: LAYER_LABELS[this.player.currentLayer],
+        sentenceSteps: { ...this.player.sentenceSteps },
+        sentenceCompletedCount: this.player.sentenceCompletedCount,
+        sentenceFlashBanner: this.player.sentenceFlashBanner,
+        lastLandingGrade: this.player.lastLandingGrade,
+        landingGradeTimer: this.player.landingGradeTimer,
+        transferChainCount: this.player.transferChainCount,
+        activeSurfaceClass: this.player.activeSurfaceClass,
+        godFlowActive: this.assists.godFlow,
+        incomingProjectile: !this.player.inMyceliumRave
+          ? this.combat.getIncomingProjectileThreat(
+              this.player.ridingBike ? this.player.bikePos : this.player.position,
+            )
+          : null,
         squadName: this.squad.getSquadName(),
         squadMembers: this.squad.getSquadHud(),
         teamComboCallout: this.combat.teamComboCallout,
@@ -1467,6 +1524,23 @@ export class BanqWorldEngine {
         sfxMuted: this.audio.isSfxMuted(),
       },
     });
+  }
+
+  public setTraversalAssist<K extends keyof TraversalAssistsState>(
+    key: K,
+    value: TraversalAssistsState[K],
+  ): void {
+    this.assists = { ...this.assists, [key]: value };
+    this.player.assists = { ...this.assists };
+    saveTraversalAssists(this.assists);
+    this.pushHudSnapshot();
+  }
+
+  public resetTraversalAssists(): void {
+    this.assists = { ...DEFAULT_TRAVERSAL_ASSISTS };
+    this.player.assists = { ...this.assists };
+    saveTraversalAssists(this.assists);
+    this.pushHudSnapshot();
   }
 
   private afterDraw(cb: () => void): void {
@@ -1525,7 +1599,7 @@ export class BanqWorldEngine {
         );
         this.camera.lookAt(0, baseY + 4.0, 0);
 
-        this.trickPark.update(this.elapsed);
+        this.trickPark.update(this.elapsed, simDt);
         const colRes = this.colosseum.update(
           simDt,
           this.elapsed,
@@ -1673,7 +1747,7 @@ export class BanqWorldEngine {
       } else {
         const activeRegion = regionAt(focus.x, focus.z);
         this.chunks.update(focus.x, focus.z);
-        this.trickPark.update(this.elapsed);
+        this.trickPark.update(this.elapsed, simDt);
 
         const colRes = this.colosseum.update(
           simDt,

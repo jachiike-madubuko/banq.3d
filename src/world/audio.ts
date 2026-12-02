@@ -1151,24 +1151,135 @@ export class WorldAmbientAudio {
     }
   }
 
-  public playGrindSpark(pitchBoost = 0): void {
+  public playGrindSpark(
+    pitchBoost = 0,
+    surfaceClass: 'rail' | 'ledge' | 'wire' | 'pole_bar' = 'rail',
+  ): void {
     const ctx = this.ensureSfxCtx();
     if (!ctx || !this.hiHatNoiseBuffer) return;
     const t = ctx.currentTime + 0.004;
+
+    if (surfaceClass === 'wire') {
+      // Singing high-tension electric wire hum + micro crackle
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(660 + pitchBoost * 420, t);
+      osc.frequency.exponentialRampToValueAtTime(740 + pitchBoost * 460, t + 0.065);
+      gain.gain.setValueAtTime(0.052 * this.volume, t);
+      gain.gain.exponentialRampToValueAtTime(0.001, t + 0.072);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(t);
+      osc.stop(t + 0.078);
+    } else if (surfaceClass === 'pole_bar') {
+      // Hollow metallic pole-top balance ring
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(1120 + pitchBoost * 380, t);
+      gain.gain.setValueAtTime(0.055 * this.volume, t);
+      gain.gain.exponentialRampToValueAtTime(0.001, t + 0.08);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(t);
+      osc.stop(t + 0.085);
+    }
+
     const src = ctx.createBufferSource();
     src.buffer = this.hiHatNoiseBuffer;
     const bp = ctx.createBiquadFilter();
     bp.type = 'bandpass';
-    bp.frequency.value = 3400 + pitchBoost * 1600;
-    bp.Q.value = 4.2;
+    if (surfaceClass === 'ledge') {
+      // Deeper gritty concrete/stone ledge rasp
+      bp.frequency.value = 1450 + pitchBoost * 650;
+      bp.Q.value = 2.4;
+    } else if (surfaceClass === 'wire') {
+      bp.frequency.value = 5200 + pitchBoost * 1800;
+      bp.Q.value = 6.2;
+    } else {
+      bp.frequency.value = 3400 + pitchBoost * 1600;
+      bp.Q.value = 4.2;
+    }
     const gain = ctx.createGain();
-    gain.gain.setValueAtTime(0.065 * this.volume, t);
+    gain.gain.setValueAtTime((surfaceClass === 'ledge' ? 0.078 : 0.065) * this.volume, t);
     gain.gain.exponentialRampToValueAtTime(0.001, t + 0.065);
     src.connect(bp);
     bp.connect(gain);
     gain.connect(ctx.destination);
     src.start(t);
     src.stop(t + 0.075);
+  }
+
+  /**
+   * Quiet crisp confirmation on Clean landings; subdued low thud on Sketchy landings (Spec §7).
+   */
+  public playLandingConfirm(grade: 'clean' | 'sketchy'): void {
+    const ctx = this.ensureSfxCtx();
+    if (!ctx) return;
+    const t = ctx.currentTime + 0.003;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    if (grade === 'clean') {
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(520, t);
+      osc.frequency.exponentialRampToValueAtTime(780, t + 0.055);
+      gain.gain.setValueAtTime(0.055 * this.volume, t);
+      gain.gain.exponentialRampToValueAtTime(0.001, t + 0.075);
+    } else {
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(115, t);
+      osc.frequency.exponentialRampToValueAtTime(62, t + 0.08);
+      gain.gain.setValueAtTime(0.032 * this.volume, t);
+      gain.gain.exponentialRampToValueAtTime(0.001, t + 0.09);
+    }
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(t);
+    osc.stop(t + 0.1);
+  }
+
+  /**
+   * Springy pneumatic bounce chime when launching off a moving street vehicle roof.
+   */
+  public playVehicleRoofBounce(): void {
+    const ctx = this.ensureSfxCtx();
+    if (!ctx) return;
+    const t = ctx.currentTime + 0.004;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(175, t);
+    osc.frequency.exponentialRampToValueAtTime(620, t + 0.13);
+    gain.gain.setValueAtTime(0.14 * this.volume, t);
+    gain.gain.exponentialRampToValueAtTime(0.001, t + 0.16);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(t);
+    osc.stop(t + 0.17);
+  }
+
+  /**
+   * Bright ascending harmonic chord when completing a full 6-word Movement Sentence.
+   */
+  public playSentenceComplete(): void {
+    const ctx = this.ensureSfxCtx();
+    if (!ctx) return;
+    const t = ctx.currentTime + 0.005;
+    const chord = [587.33, 739.99, 880, 1174.66, 1479.98];
+    for (let i = 0; i < chord.length; i++) {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'triangle';
+      const st = t + i * 0.036;
+      osc.frequency.value = chord[i];
+      gain.gain.setValueAtTime(0.085 * this.volume, st);
+      gain.gain.exponentialRampToValueAtTime(0.001, st + 0.34);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(st);
+      osc.stop(st + 0.36);
+    }
   }
 
   public playWallJump(): void {

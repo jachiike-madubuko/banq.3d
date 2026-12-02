@@ -10,6 +10,7 @@ import {
   Pause,
   Play,
   ScrollText,
+  SlidersHorizontal,
   Sparkles,
   Sun,
   Volume2,
@@ -37,12 +38,17 @@ import { RivalGangTracker } from './components/RivalGangTracker';
 import { SkillTreeDrawer } from './components/SkillTreeDrawer';
 import { StoryJournalDrawer, StoryObjectiveTracker } from './components/StoryModePanel';
 import { TitleScreen } from './components/TitleScreen';
+import { TraversalAssistsDrawer } from './components/TraversalAssistsDrawer';
 import { TrickComboOverlay } from './components/TrickComboOverlay';
 import { WorldAtlasDrawer } from './components/WorldAtlasDrawer';
 import { GeneratedRegionTrack } from './world/audio';
 import { CharacterId, ElementStanceId } from './world/combatTypes';
 import { CameraMode } from './world/player';
 import { ProgressionUnitId } from './world/progressionSystem';
+import {
+  createEmptySentenceSteps,
+  DEFAULT_TRAVERSAL_ASSISTS,
+} from './world/traversalTuning';
 import { BanqWorldEngine, HudSnapshot } from './world/worldEngine';
 
 function formatClock(hours: number): string {
@@ -105,6 +111,7 @@ const INITIAL_HUD: HudSnapshot = {
     campaignComplete: false,
     storyBanner: '',
   },
+  assists: { ...DEFAULT_TRAVERSAL_ASSISTS },
   combat: {
     shellMode: 'title',
     activeCharacter: 'dante',
@@ -134,6 +141,23 @@ const INITIAL_HUD: HudSnapshot = {
     currentTrickLabel: '',
     trickFeed: [],
     comboBankedFlash: 0,
+    trickModeActive: false,
+    trickModeContext: 'none',
+    activeRotationLabel: '',
+    lastTrickInput: '',
+    bailFlash: 0,
+    bailMessage: '',
+    currentLayer: 0,
+    currentLayerLabel: 'L0 STREET',
+    sentenceSteps: createEmptySentenceSteps(),
+    sentenceCompletedCount: 0,
+    sentenceFlashBanner: '',
+    lastLandingGrade: null,
+    landingGradeTimer: 0,
+    transferChainCount: 0,
+    activeSurfaceClass: null,
+    godFlowActive: false,
+    incomingProjectile: null,
     squadName: 'WEST TUNNEL SQUAD',
     squadMembers: [],
     teamComboCallout: null,
@@ -174,6 +198,7 @@ export default function App() {
   const [controlsOpen, setControlsOpen] = useState(false);
   const [skillsOpen, setSkillsOpen] = useState(false);
   const [storyJournalOpen, setStoryJournalOpen] = useState(false);
+  const [assistsOpen, setAssistsOpen] = useState(false);
   const [timeSlider, setTimeSlider] = useState(10.4);
   const [cycleRunning, setCycleRunning] = useState(false);
   const [painterlyOn, setPainterlyOn] = useState(true);
@@ -218,12 +243,13 @@ export default function App() {
       if (e.repeat) return;
 
       if (e.code === 'Escape') {
-        if (atlasOpen || musicOpen || controlsOpen || skillsOpen || storyJournalOpen) {
+        if (atlasOpen || musicOpen || controlsOpen || skillsOpen || storyJournalOpen || assistsOpen) {
           setAtlasOpen(false);
           setMusicOpen(false);
           setControlsOpen(false);
           setSkillsOpen(false);
           setStoryJournalOpen(false);
+          setAssistsOpen(false);
           return;
         }
         const mode = hud.combat.shellMode;
@@ -236,17 +262,27 @@ export default function App() {
 
       if (e.code === 'KeyH') {
         setDockOpen((prev) => !prev);
+      } else if (e.code === 'KeyM') {
+        setAtlasOpen(false);
+        setMusicOpen(false);
+        setControlsOpen(false);
+        setSkillsOpen(false);
+        setStoryJournalOpen(false);
+        setAssistsOpen((prev) => !prev);
       } else if (e.code === 'KeyU') {
         setAtlasOpen(false);
         setMusicOpen(false);
         setControlsOpen(false);
         setStoryJournalOpen(false);
+        setAssistsOpen(false);
         setSkillsOpen((prev) => !prev);
       } else if (e.code === 'KeyN') {
+        if (engineRef.current?.isTrickModeActive()) return;
         setAtlasOpen(false);
         setMusicOpen(false);
         setControlsOpen(false);
         setSkillsOpen(false);
+        setAssistsOpen(false);
         setStoryJournalOpen((prev) => !prev);
       } else if (e.code === 'Digit1') {
         engineRef.current?.teleportToRegion('colosseum');
@@ -264,7 +300,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [atlasOpen, musicOpen, controlsOpen, skillsOpen, storyJournalOpen, hud.combat.shellMode]);
+  }, [atlasOpen, musicOpen, controlsOpen, skillsOpen, storyJournalOpen, assistsOpen, hud.combat.shellMode]);
 
   const handleSelectStarter = (char: CharacterId) => {
     setSelectedStarter(char);
@@ -528,6 +564,7 @@ export default function App() {
                 setMusicOpen(false);
                 setControlsOpen(false);
                 setStoryJournalOpen(false);
+                setAssistsOpen(false);
                 setSkillsOpen((v) => !v);
               }}
               className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-[#0e131c]/88 hover:bg-[#19202d] border border-white/12 text-xs font-medium text-[#f4f1ea] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
@@ -547,6 +584,7 @@ export default function App() {
                 setMusicOpen(false);
                 setControlsOpen(false);
                 setSkillsOpen(false);
+                setAssistsOpen(false);
                 setStoryJournalOpen((v) => !v);
               }}
               className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-[#0e131c]/88 hover:bg-[#19202d] border border-white/12 text-xs font-medium text-[#f4f1ea] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
@@ -561,6 +599,7 @@ export default function App() {
                 setMusicOpen(false);
                 setSkillsOpen(false);
                 setStoryJournalOpen(false);
+                setAssistsOpen(false);
                 setAtlasOpen((v) => !v);
               }}
               className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-[#0e131c]/88 hover:bg-[#19202d] border border-white/12 text-xs font-medium text-[#f4f1ea] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
@@ -575,6 +614,7 @@ export default function App() {
                 setControlsOpen(false);
                 setSkillsOpen(false);
                 setStoryJournalOpen(false);
+                setAssistsOpen(false);
                 setMusicOpen((v) => !v);
               }}
               className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-[#0e131c]/88 hover:bg-[#19202d] border border-white/12 text-xs font-medium text-[#f4f1ea] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
@@ -589,6 +629,7 @@ export default function App() {
                 setMusicOpen(false);
                 setSkillsOpen(false);
                 setStoryJournalOpen(false);
+                setAssistsOpen(false);
                 setControlsOpen((v) => !v);
               }}
               className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-[#0e131c]/88 hover:bg-[#19202d] border border-white/12 text-xs font-medium text-[#f4f1ea] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
@@ -827,8 +868,33 @@ export default function App() {
                   </span>
                 </div>
 
-                {/* Shader & Music */}
+                {/* Assists / God Flow, Shader & Music */}
                 <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAtlasOpen(false);
+                      setMusicOpen(false);
+                      setControlsOpen(false);
+                      setSkillsOpen(false);
+                      setStoryJournalOpen(false);
+                      setAssistsOpen((v) => !v);
+                    }}
+                    className={`inline-flex items-center gap-1.5 h-8 px-2.5 rounded-md border text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                      hud.assists.godFlow
+                        ? 'bg-[#173647] border-[#7eeeff]/65 text-[#e8fbff]'
+                        : assistsOpen
+                          ? 'bg-[#252d3e] border-[#e8c170]/55 text-[#f4f1ea]'
+                          : 'bg-[#181f2c] hover:bg-[#232c3d] border-white/10 text-[#f4f1ea]'
+                    }`}
+                  >
+                    <SlidersHorizontal
+                      className={`w-3.5 h-3.5 ${
+                        hud.assists.godFlow ? 'text-[#7eeeff]' : 'text-[#e8c170]'
+                      }`}
+                    />
+                    {hud.assists.godFlow ? 'God Flow (M)' : 'Assists (M)'}
+                  </button>
                   <button
                     type="button"
                     onClick={handleTogglePainterly}
@@ -911,6 +977,13 @@ export default function App() {
             onResetCampaign={() => engineRef.current?.resetStoryCampaign()}
             onCompleteChapter={() => engineRef.current?.completeStoryChapterNow()}
             onTeleportWaypoint={() => engineRef.current?.teleportToStoryWaypoint()}
+          />
+          <TraversalAssistsDrawer
+            open={assistsOpen}
+            assists={hud.assists}
+            onToggle={(key, value) => engineRef.current?.setTraversalAssist(key, value)}
+            onReset={() => engineRef.current?.resetTraversalAssists()}
+            onClose={() => setAssistsOpen(false)}
           />
         </>
       )}

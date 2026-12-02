@@ -3,12 +3,25 @@ import { clamp } from './noise';
 import { applyPainterlyUplift, PainterlyUniforms } from './painterly';
 import { groundHeightAt } from './terrain';
 import { ProceduralTextures } from './textures';
+import {
+  GuideSurfaceClass,
+  inferVerticalLayer,
+  SurfaceRole,
+  TRAVERSAL_TUNING,
+  VerticalLayer,
+} from './traversalTuning';
 
 export interface GrindRailData {
   id: string;
   label: string;
   color: string;
   closed: boolean;
+  role: SurfaceRole;
+  surfaceClass: GuideSurfaceClass;
+  layer: VerticalLayer;
+  mesh: THREE.Mesh;
+  baseMat: THREE.MeshStandardMaterial;
+  transferLinks: number[];
   points: THREE.Vector3[];
   cumLengths: number[];
   totalLength: number;
@@ -29,6 +42,8 @@ export interface LaunchRampData {
   length: number;
   height: number;
   launchPower: number;
+  role: SurfaceRole;
+  layer: VerticalLayer;
   minX: number;
   maxX: number;
   minZ: number;
@@ -43,6 +58,8 @@ export interface WallRideSurfaceData {
   halfWidth: number;
   halfHeight: number;
   color: string;
+  role: SurfaceRole;
+  layer: VerticalLayer;
   minX: number;
   maxX: number;
   minZ: number;
@@ -58,11 +75,51 @@ export interface ElevatedDeckData {
   halfD: number;
   cosYaw: number;
   sinYaw: number;
+  role: SurfaceRole;
+  layer: VerticalLayer;
   minX: number;
   maxX: number;
   minZ: number;
   maxZ: number;
   color: string;
+}
+
+export interface UnderpassZoneData {
+  id: string;
+  minX: number;
+  maxX: number;
+  minZ: number;
+  maxZ: number;
+  roofY: number;
+}
+
+export interface MovingStreetVehicle {
+  id: string;
+  label: string;
+  group: THREE.Group;
+  route: THREE.Vector3[];
+  cumLengths: number[];
+  totalLength: number;
+  distAlong: number;
+  speed: number;
+  halfWidth: number;
+  halfLength: number;
+  bodyHeight: number;
+  pos: THREE.Vector3;
+  vel: THREE.Vector3;
+  yaw: number;
+  cosYaw: number;
+  sinYaw: number;
+}
+
+export interface VehicleInteractionResult {
+  kind: 'roof_bounce' | 'block_hit';
+  label: string;
+  topY: number;
+  vx: number;
+  vz: number;
+  normalX: number;
+  normalZ: number;
 }
 
 export interface RailSnapResult {
@@ -80,6 +137,7 @@ export interface WallRideHit {
   normal: THREE.Vector3;
   tangent: THREE.Vector3;
   color: string;
+  layer: VerticalLayer;
 }
 
 export interface RampSampleResult {
@@ -89,12 +147,21 @@ export interface RampSampleResult {
   launchVx: number;
   launchVy: number;
   launchVz: number;
+  layer: VerticalLayer;
 }
 
 const _tmpA = new THREE.Vector3();
 const _tmpB = new THREE.Vector3();
 const _tmpSeg = new THREE.Vector3();
 const _tmpProj = new THREE.Vector3();
+const _vehPos = new THREE.Vector3();
+const _vehTan = new THREE.Vector3();
+
+const SPATIAL_CELL_SIZE = 44;
+
+function cellKey(cx: number, cz: number): number {
+  return ((cx + 512) << 12) ^ (cz + 512);
+}
 
 /**
  * Multi-Level Open-World & Colosseum Skate / JSRF Trick Park:
@@ -116,13 +183,34 @@ export class WorldTrickPark {
   public readonly ramps: LaunchRampData[] = [];
   public readonly walls: WallRideSurfaceData[] = [];
   public readonly decks: ElevatedDeckData[] = [];
+  public readonly underpasses: UnderpassZoneData[] = [];
+  public readonly vehicles: MovingStreetVehicle[] = [];
 
   private readonly colosseumBaseY: number;
   private readonly animatedGlowMats: THREE.MeshStandardMaterial[] = [];
+  private readonly linePreviewMat: THREE.MeshStandardMaterial;
+  private highlightedRailIdx = -1;
+
+  // 2D Spatial Hash Grids for sub-millisecond traversal queries across all 5 cities
+  private readonly railGrid = new Map<number, number[]>();
+  private readonly wallGrid = new Map<number, number[]>();
+  private readonly rampGrid = new Map<number, number[]>();
+  private readonly deckGrid = new Map<number, number[]>();
+  private readonly queryStamp: Uint32Array = new Uint32Array(1024);
+  private queryCounter = 1;
 
   constructor(textures: ProceduralTextures, painterly: PainterlyUniforms) {
     this.group.name = 'BanqTrickPark';
     this.colosseumBaseY = groundHeightAt(0, 0);
+
+    // Bright gold-white emissive highlight material for Next-Guide Line Preview Tint (Spec §7)
+    this.linePreviewMat = new THREE.MeshStandardMaterial({
+      color: '#fffef2',
+      emissive: '#ffe074',
+      emissiveIntensity: 2.35,
+      roughness: 0.12,
+      metalness: 0.72,
+    });
 
     const railSupportMat = applyPainterlyUplift(
       new THREE.MeshStandardMaterial({ color: '#2b3342', roughness: 0.45, metalness: 0.65 }),
@@ -182,6 +270,9 @@ export class WorldTrickPark {
       color: string,
       closed = false,
       addSupports = true,
+      surfaceClass: GuideSurfaceClass = 'rail',
+      layerOverride?: VerticalLayer,
+      tubeRadius = 0.19,
     ) => {
       if (rawPoints.length < 2) return;
       const curve = new THREE.CatmullRomCurve3(rawPoints, closed, 'catmullrom', 0.35);
@@ -194,23 +285,46 @@ export class WorldTrickPark {
       let maxX = -Infinity;
       let minZ = Infinity;
       let maxZ = -Infinity;
+      let avgHeightAbove = 0;
       for (let i = 0; i < sampled.length; i++) {
         const p = sampled[i];
         if (p.x < minX) minX = p.x;
         if (p.x > maxX) maxX = p.x;
         if (p.z < minZ) minZ = p.z;
         if (p.z > maxZ) maxZ = p.z;
+        avgHeightAbove += p.y - groundHeightAt(p.x, p.z);
         if (i > 0) {
           total += p.distanceTo(sampled[i - 1]);
           cumLengths.push(total);
         }
       }
+      avgHeightAbove /= Math.max(1, sampled.length);
+      const inferredLayer: VerticalLayer =
+        layerOverride !== undefined
+          ? layerOverride
+          : surfaceClass === 'wire'
+            ? avgHeightAbove > 11.5
+              ? 4
+              : 3
+            : inferVerticalLayer(avgHeightAbove);
+
+      const baseMat = makeRailMat(color);
+      const tubeGeo = new THREE.TubeGeometry(curve, sampleCount, tubeRadius, 7, closed);
+      const railMesh = new THREE.Mesh(tubeGeo, baseMat);
+      railMesh.castShadow = false;
+      this.group.add(railMesh);
 
       const railData: GrindRailData = {
         id,
         label,
         color,
         closed,
+        role: 'guide',
+        surfaceClass,
+        layer: inferredLayer,
+        mesh: railMesh,
+        baseMat,
+        transferLinks: [],
         points: sampled,
         cumLengths,
         totalLength: total,
@@ -220,11 +334,6 @@ export class WorldTrickPark {
         maxZ,
       };
       this.rails.push(railData);
-
-      const tubeGeo = new THREE.TubeGeometry(curve, sampleCount, 0.19, 7, closed);
-      const railMesh = new THREE.Mesh(tubeGeo, makeRailMat(color));
-      railMesh.castShadow = false;
-      this.group.add(railMesh);
 
       if (addSupports) {
         const step = Math.max(4, Math.floor(sampled.length / 7));
@@ -252,14 +361,18 @@ export class WorldTrickPark {
       height: number,
       trimColor: string,
       baseYOverride?: number,
-      launchPower = 23.0,
+      launchPower = 23.5,
+      layerOverride?: VerticalLayer,
     ) => {
       const lenNorm = Math.hypot(dirX, dirZ) || 1;
       const dx = dirX / lenNorm;
       const dz = dirZ / lenNorm;
-      const baseY = baseYOverride !== undefined ? baseYOverride : groundHeightAt(x, z) + 0.16;
+      const gy = groundHeightAt(x, z);
+      const baseY = baseYOverride !== undefined ? baseYOverride : gy + 0.16;
       const yaw = Math.atan2(dx, dz);
       const reach = Math.hypot(width * 0.54, length * 0.54) + 1.5;
+      const rampLayer: VerticalLayer =
+        layerOverride !== undefined ? layerOverride : inferVerticalLayer(baseY - gy + height * 0.5);
 
       this.ramps.push({
         x,
@@ -272,6 +385,8 @@ export class WorldTrickPark {
         length,
         height,
         launchPower,
+        role: 'lift',
+        layer: rampLayer,
         minX: x - reach,
         maxX: x + reach,
         minZ: z - reach,
@@ -332,9 +447,11 @@ export class WorldTrickPark {
       const nz = normalZ / nLen;
       const tx = -nz;
       const tz = nx;
-      const baseY = baseYOverride !== undefined ? baseYOverride : groundHeightAt(x, z) + 0.2;
+      const gy = groundHeightAt(x, z);
+      const baseY = baseYOverride !== undefined ? baseYOverride : gy + 0.2;
       const centerY = baseY + height * 0.5 + 0.65;
       const reach = width * 0.55 + 3.5;
+      const wallLayer: VerticalLayer = baseYOverride !== undefined ? 4 : 3;
 
       this.walls.push({
         id,
@@ -344,11 +461,31 @@ export class WorldTrickPark {
         halfWidth: width * 0.5,
         halfHeight: height * 0.5,
         color,
+        role: 'link',
+        layer: wallLayer,
         minX: x - reach,
         maxX: x + reach,
         minZ: z - reach,
         maxZ: z + reach,
       });
+
+      // Multi-role billboard top frame rail (Spec §3.4: face wallrides, top bar grinds!)
+      const topRailY = centerY + height * 0.5 + 0.16;
+      addRail(
+        `${id}-top-frame`,
+        'Billboard Frame Rail',
+        [
+          new THREE.Vector3(x - tx * (width * 0.48), topRailY, z - tz * (width * 0.48)),
+          new THREE.Vector3(x, topRailY, z),
+          new THREE.Vector3(x + tx * (width * 0.48), topRailY, z + tz * (width * 0.48)),
+        ],
+        color,
+        false,
+        false,
+        'rail',
+        wallLayer,
+        0.15,
+      );
 
       const panelGroup = new THREE.Group();
       panelGroup.position.set(x, centerY, z);
@@ -364,6 +501,11 @@ export class WorldTrickPark {
       topBar.position.y = height * 0.5;
       const botBar = new THREE.Mesh(new THREE.BoxGeometry(width + 0.3, 0.24, 0.62), glowTrimMat);
       botBar.position.y = -height * 0.5;
+
+      // Cool high-layer overhead sign floodlamp hood (Spec §3.3 / §3.4 visual layer cue)
+      const lampMat = makeRailMat('#7eeeff');
+      const lampBar = new THREE.Mesh(new THREE.BoxGeometry(width * 0.62, 0.14, 0.36), lampMat);
+      lampBar.position.set(0, height * 0.5 + 0.22, 0.36);
 
       const stripeGeo = new THREE.BoxGeometry(width * 0.72, 0.22, 0.08);
       for (let s = -1; s <= 1; s++) {
@@ -381,7 +523,7 @@ export class WorldTrickPark {
         panelGroup.add(stiltL, stiltR);
       }
 
-      panelGroup.add(frame, topBar, botBar);
+      panelGroup.add(frame, topBar, botBar, lampBar);
       this.group.add(panelGroup);
     };
 
@@ -401,6 +543,7 @@ export class WorldTrickPark {
       deckColor: string,
       trimColor: string,
       floating = false,
+      layerOverride?: VerticalLayer,
     ): number => {
       const gy = Math.max(groundHeightAt(x, z), 1.6);
       const topY = gy + elevationAboveGround;
@@ -410,6 +553,14 @@ export class WorldTrickPark {
       const cosYaw = Math.cos(yaw);
       const sinYaw = Math.sin(yaw);
       const reach = Math.hypot(halfW, halfD) + 1.2;
+      const deckLayer: VerticalLayer =
+        layerOverride !== undefined
+          ? layerOverride
+          : elevationAboveGround >= 9.5
+            ? 4
+            : elevationAboveGround >= 4.0
+              ? 3
+              : 1;
 
       this.decks.push({
         id,
@@ -420,6 +571,8 @@ export class WorldTrickPark {
         halfD,
         cosYaw,
         sinYaw,
+        role: 'land',
+        layer: deckLayer,
         minX: x - reach,
         maxX: x + reach,
         minZ: z - reach,
@@ -1187,61 +1340,1243 @@ export class WorldTrickPark {
       '#8fd6ff',
       airRoofY['air-roof-studio'],
     );
+    // =========================================================================
+    // TRAVERSAL CITY DEV SPEC v1.0 — L0–L4 HARDWARE ACROSS ALL 5 BANQ CITIES
+    // (Median Street Rails, Sagging Overhead Wires, Pole-Top Balance Perches,
+    //  Underpass Pillar Slaloms, and Composite Looping Bounceable Street Vehicles)
+    // =========================================================================
+    const wireAnchorMat = applyPainterlyUplift(
+      new THREE.MeshStandardMaterial({ color: '#323c4e', roughness: 0.42, metalness: 0.72 }),
+      painterly,
+    );
+    const insulatorMat = new THREE.MeshStandardMaterial({
+      color: '#dceeff',
+      emissive: '#67e8f9',
+      emissiveIntensity: 1.5,
+      roughness: 0.2,
+      metalness: 0.4,
+    });
+    const warmLampMat = new THREE.MeshStandardMaterial({
+      color: '#fff4d6',
+      emissive: '#f5b971',
+      emissiveIntensity: 1.75,
+      roughness: 0.25,
+      metalness: 0.2,
+    });
+    const coolLampMat = new THREE.MeshStandardMaterial({
+      color: '#e0f7ff',
+      emissive: '#67e8f9',
+      emissiveIntensity: 1.85,
+      roughness: 0.2,
+      metalness: 0.3,
+    });
+    const insulatorGeo = new THREE.CylinderGeometry(0.18, 0.22, 0.34, 8);
+    const mastPoleGeo = new THREE.CylinderGeometry(0.13, 0.19, 1, 8);
+    const lampBulbGeo = new THREE.BoxGeometry(0.95, 0.16, 0.32);
+
+    /**
+     * Spec §3.2 — Sagging Overhead Wire anchored cleanly to readable poles/roof hardware.
+     */
+    const addOverheadWire = (
+      id: string,
+      label: string,
+      pStart: THREE.Vector3,
+      pEnd: THREE.Vector3,
+      sag: number,
+      color: string,
+      layer: VerticalLayer = 3,
+      addAnchorMasts = true,
+    ) => {
+      const pts: THREE.Vector3[] = [];
+      const steps = 6;
+      for (let i = 0; i <= steps; i++) {
+        const t = i / steps;
+        const x = THREE.MathUtils.lerp(pStart.x, pEnd.x, t);
+        const z = THREE.MathUtils.lerp(pStart.z, pEnd.z, t);
+        // Smooth parabolic catenary dip gives speed cue + natural low-point exit
+        const dip = 4 * t * (1 - t) * sag;
+        const y = THREE.MathUtils.lerp(pStart.y, pEnd.y, t) - dip;
+        pts.push(new THREE.Vector3(x, y, z));
+      }
+      addRail(id, label, pts, color, false, false, 'wire', layer, 0.095);
+
+      if (addAnchorMasts) {
+        for (const anchor of [pStart, pEnd]) {
+          const gy = groundHeightAt(anchor.x, anchor.z);
+          const mastH = Math.max(1.8, anchor.y - gy + 0.4);
+          if (mastH < 34) {
+            const mast = new THREE.Mesh(mastPoleGeo, wireAnchorMat);
+            mast.scale.set(1, mastH, 1);
+            mast.position.set(anchor.x, gy + mastH * 0.5, anchor.z);
+            this.group.add(mast);
+          }
+          const ins = new THREE.Mesh(insulatorGeo, insulatorMat);
+          ins.position.set(anchor.x, anchor.y + 0.16, anchor.z);
+          this.group.add(ins);
+        }
+      }
+    };
+
+    /**
+     * Spec §3.3 — Pole-Top Balance Pivot with warm L0 street lamp + cool L3/L4 top bar.
+     */
+    const addPoleTopPerch = (
+      id: string,
+      label: string,
+      x: number,
+      z: number,
+      heightAboveGround: number,
+      barLength: number,
+      yaw: number,
+      color: string,
+      layer: VerticalLayer = 3,
+    ) => {
+      const gy = groundHeightAt(x, z);
+      const topY = gy + heightAboveGround;
+      const dx = Math.sin(yaw);
+      const dz = Math.cos(yaw);
+
+      // Thin honest pole shaft (no invisible fat collision cylinder)
+      const shaft = new THREE.Mesh(mastPoleGeo, wireAnchorMat);
+      shaft.scale.set(0.95, heightAboveGround, 0.95);
+      shaft.position.set(x, gy + heightAboveGround * 0.5, z);
+
+      // Warm ground-level lamp arm (L0/L1 warmth)
+      const warmArm = new THREE.Mesh(lampBulbGeo, warmLampMat);
+      warmArm.position.set(x, gy + Math.min(heightAboveGround * 0.55, 4.4), z);
+      warmArm.rotation.y = yaw;
+
+      // Cool high-layer cross-arm beacon (L3/L4 cool light cue)
+      const coolCap = new THREE.Mesh(lampBulbGeo, coolLampMat);
+      coolCap.position.set(x, topY - 0.18, z);
+      coolCap.rotation.y = yaw;
+
+      this.group.add(shaft, warmArm, coolCap);
+
+      addRail(
+        id,
+        label,
+        [
+          new THREE.Vector3(x - dx * (barLength * 0.5), topY, z - dz * (barLength * 0.5)),
+          new THREE.Vector3(x, topY + 0.08, z),
+          new THREE.Vector3(x + dx * (barLength * 0.5), topY, z + dz * (barLength * 0.5)),
+        ],
+        color,
+        false,
+        false,
+        'pole_bar',
+        layer,
+        0.15,
+      );
+    };
+
+    /**
+     * Spec §3.7 & §4 — L2 Underpass Pillar Slalom with walkable L3 overpass deck,
+     * entry/exit ramps on opposite ends (Two Ways Up, Two Ways Down), and twin low shortcut rails.
+     */
+    const addUnderpassSlalom = (
+      id: string,
+      label: string,
+      cx: number,
+      cz: number,
+      dirX: number,
+      dirZ: number,
+      length: number,
+      width: number,
+      clearanceH: number,
+      deckColor: string,
+      accentColor: string,
+    ) => {
+      const lenNorm = Math.hypot(dirX, dirZ) || 1;
+      const dx = dirX / lenNorm;
+      const dz = dirZ / lenNorm;
+      const rx = -dz;
+      const rz = dx;
+      const yaw = Math.atan2(dx, dz);
+      const gy = groundHeightAt(cx, cz);
+
+      // L3 Walkable Overpass Plaza Deck above the L2 Underpass
+      const topY = addRooftopDeck(
+        `${id}-overpass`,
+        cx,
+        cz,
+        width,
+        length,
+        clearanceH,
+        yaw,
+        deckColor,
+        accentColor,
+        false,
+        3,
+      );
+
+      // Two entry/exit wedge ramps climbing from street up onto the L3 overpass deck
+      addLaunchRamp(
+        cx - dx * (length * 0.5 + 6.5),
+        cz - dz * (length * 0.5 + 6.5),
+        dx,
+        dz,
+        width * 0.45,
+        11.5,
+        clearanceH * 0.72,
+        accentColor,
+        undefined,
+        22.5,
+        1,
+      );
+      addLaunchRamp(
+        cx + dx * (length * 0.5 + 6.5),
+        cz + dz * (length * 0.5 + 6.5),
+        -dx,
+        -dz,
+        width * 0.45,
+        11.5,
+        clearanceH * 0.72,
+        accentColor,
+        undefined,
+        22.5,
+        1,
+      );
+
+      // Warm L2 underpass slalom pillars & twin low shortcut grind rails
+      const halfL = length * 0.46;
+      const railOff = width * 0.24;
+      for (const side of [-1, 1]) {
+        const p1x = cx - dx * halfL + rx * railOff * side;
+        const p1z = cz - dz * halfL + rz * railOff * side;
+        const p2x = cx + dx * halfL + rx * railOff * side;
+        const p2z = cz + dz * halfL + rz * railOff * side;
+        addRail(
+          `${id}-l2-rail-${side > 0 ? 'r' : 'l'}`,
+          `${label} Shortcut Rail`,
+          [
+            new THREE.Vector3(p1x, groundHeightAt(p1x, p1z) + 1.15, p1z),
+            new THREE.Vector3(
+              cx + rx * railOff * side,
+              groundHeightAt(cx + rx * railOff * side, cz + rz * railOff * side) + 1.22,
+              cz + rz * railOff * side,
+            ),
+            new THREE.Vector3(p2x, groundHeightAt(p2x, p2z) + 1.15, p2z),
+          ],
+          '#fb923c',
+          false,
+          true,
+          'ledge',
+          2,
+          0.18,
+        );
+      }
+
+      // Central slalom column pair + warm ceiling strip lights
+      for (const t of [-0.28, 0.28]) {
+        const px = cx + dx * (length * t);
+        const pz = cz + dz * (length * t);
+        const pGy = groundHeightAt(px, pz);
+        const pH = Math.max(2.5, topY - 1.0 - pGy);
+        const col = new THREE.Mesh(pillarGeo, railSupportMat);
+        col.scale.set(0.75, pH, 0.75);
+        col.position.set(px, pGy + pH * 0.5, pz);
+        const ceilLight = new THREE.Mesh(lampBulbGeo, warmLampMat);
+        ceilLight.scale.set(width * 0.42, 1, 1);
+        ceilLight.position.set(px, topY - 1.08, pz);
+        ceilLight.rotation.y = yaw;
+        this.group.add(col, ceilLight);
+      }
+
+      const reach = Math.hypot(width * 0.55, length * 0.55);
+      this.underpasses.push({
+        id,
+        minX: cx - reach,
+        maxX: cx + reach,
+        minZ: cz - reach,
+        maxZ: cz + reach,
+        roofY: topY - 0.85,
+      });
+
+      return topY;
+    };
+
+    /**
+     * Spec §3.6 & US-6.3 — Composite 8-Part Looping Street Patrol Shuttle:
+     * Acts as a Block hazard head-on, and a speed-preserving springy Land surface on its roof!
+     */
+    const vehBodyMatCache = new Map<string, THREE.MeshStandardMaterial>();
+    const makeVehMat = (hex: string, rough = 0.38, metal = 0.62) => {
+      const k = `${hex}-${rough}-${metal}`;
+      const ex = vehBodyMatCache.get(k);
+      if (ex) return ex;
+      const m = applyPainterlyUplift(
+        new THREE.MeshStandardMaterial({ color: hex, roughness: rough, metalness: metal }),
+        painterly,
+      );
+      vehBodyMatCache.set(k, m);
+      return m;
+    };
+    const vehGlassMat = new THREE.MeshStandardMaterial({
+      color: '#1b2b3d',
+      roughness: 0.14,
+      metalness: 0.88,
+    });
+    const vehTailMat = new THREE.MeshStandardMaterial({
+      color: '#ff4d6d',
+      emissive: '#ff3b5c',
+      emissiveIntensity: 1.7,
+      roughness: 0.25,
+      metalness: 0.2,
+    });
+
+    const addLoopingVehicle = (
+      id: string,
+      label: string,
+      rawLoop: Array<[number, number]>,
+      bodyHex: string,
+      accentHex: string,
+      speed: number,
+      startPhase = 0,
+    ) => {
+      if (rawLoop.length < 3) return;
+      const pts3 = rawLoop.map(([x, z]) => new THREE.Vector3(x, groundHeightAt(x, z), z));
+      const curve = new THREE.CatmullRomCurve3(pts3, true, 'catmullrom', 0.4);
+      const sampled = curve.getPoints(rawLoop.length * 8);
+      const cumLengths: number[] = [0];
+      let total = 0;
+      for (let i = 1; i < sampled.length; i++) {
+        total += sampled[i].distanceTo(sampled[i - 1]);
+        cumLengths.push(total);
+      }
+
+      // Composite 8-part kinetic city patrol van (bottom-center grounded pivot)
+      const g = new THREE.Group();
+      const chassisMat = makeVehMat(bodyHex, 0.36, 0.58);
+      const trimMat = makeVehMat('#1c222e', 0.68, 0.32);
+      const roofPadMat = makeRailMat(accentHex);
+
+      // 1. Primary Armored Hull
+      const hull = new THREE.Mesh(new THREE.BoxGeometry(2.75, 1.38, 6.2), chassisMat);
+      hull.position.set(0, 1.05, 0);
+      // 2. Angled Cabin Canopy
+      const canopy = new THREE.Mesh(new THREE.BoxGeometry(2.45, 0.82, 4.15), vehGlassMat);
+      canopy.position.set(0, 2.02, -0.25);
+      // 3. Bright Flat Bounce-Pad Roof Deck (clear visual cue for US-6.3 roof landing!)
+      const roofDeck = new THREE.Mesh(new THREE.BoxGeometry(2.58, 0.16, 4.45), chassisMat);
+      roofDeck.position.set(0, 2.48, -0.2);
+      const roofTrim = new THREE.Mesh(new THREE.BoxGeometry(2.25, 0.08, 3.8), roofPadMat);
+      roofTrim.position.set(0, 2.58, -0.2);
+      // 4. Front Bumper Bull-Bar
+      const bumper = new THREE.Mesh(new THREE.BoxGeometry(2.85, 0.42, 0.55), trimMat);
+      bumper.position.set(0, 0.58, 3.18);
+      // 5. Twin Warm Headlights
+      const headL = new THREE.Mesh(new THREE.BoxGeometry(0.62, 0.24, 0.12), warmLampMat);
+      headL.position.set(-0.88, 1.08, 3.12);
+      const headR = headL.clone();
+      headR.position.x = 0.88;
+      // 6. Rear Crimson Brake Bar
+      const tailBar = new THREE.Mesh(new THREE.BoxGeometry(2.35, 0.22, 0.12), vehTailMat);
+      tailBar.position.set(0, 1.18, -3.12);
+      // 7-8. Four Hover-Wheel Pods
+      const wheelGeo = new THREE.CylinderGeometry(0.46, 0.46, 0.42, 10);
+      wheelGeo.rotateZ(Math.PI * 0.5);
+      for (const sx of [-1.28, 1.28]) {
+        for (const sz of [-1.95, 1.95]) {
+          const w = new THREE.Mesh(wheelGeo, trimMat);
+          w.position.set(sx, 0.48, sz);
+          g.add(w);
+        }
+      }
+
+      g.add(hull, canopy, roofDeck, roofTrim, bumper, headL, headR, tailBar);
+      this.group.add(g);
+
+      const initDist = ((startPhase % 1) + 1) % 1 * total;
+      this.vehicles.push({
+        id,
+        label,
+        group: g,
+        route: sampled,
+        cumLengths,
+        totalLength: total,
+        distAlong: initDist,
+        speed,
+        halfWidth: 1.55,
+        halfLength: 3.35,
+        bodyHeight: 2.64,
+        pos: new THREE.Vector3(),
+        vel: new THREE.Vector3(),
+        yaw: 0,
+        cosYaw: 1,
+        sinYaw: 0,
+      });
+    };
+
+    // -------------------------------------------------------------------------
+    // 1. COLOSSEUM TERMINAL PLAZA (First-Look Median Line + Transfer Pairs + L2/L3/L4)
+    // -------------------------------------------------------------------------
+    // Immediate 3-second sightline right ahead of spawn (0, 36) -> (0, -28)
+    addRail(
+      'col-median-center-rail',
+      'Terminal Median Center Rail',
+      [
+        new THREE.Vector3(0, groundHeightAt(0, 26) + 1.12, 26),
+        new THREE.Vector3(0, groundHeightAt(0, 8) + 1.28, 8),
+        new THREE.Vector3(0, groundHeightAt(0, -12) + 1.38, -12),
+        new THREE.Vector3(0, groundHeightAt(0, -32) + 1.22, -32),
+      ],
+      '#f0b85a',
+      false,
+      true,
+      'rail',
+      1,
+    );
+    // Parallel Transfer Partner Rails (3.8m lateral transfer budget on both flanks!)
+    addRail(
+      'col-transfer-partner-e',
+      'Terminal Transfer Rail East',
+      [
+        new THREE.Vector3(4.0, groundHeightAt(4.0, 22) + 1.35, 22),
+        new THREE.Vector3(4.2, groundHeightAt(4.2, 2) + 1.95, 2),
+        new THREE.Vector3(4.4, groundHeightAt(4.4, -22) + 2.4, -22),
+      ],
+      '#67e8f9',
+      false,
+      true,
+      'rail',
+      1,
+    );
+    addRail(
+      'col-transfer-partner-w',
+      'Terminal Transfer Rail West',
+      [
+        new THREE.Vector3(-4.0, groundHeightAt(-4.0, 22) + 1.35, 22),
+        new THREE.Vector3(-4.2, groundHeightAt(-4.2, 2) + 1.95, 2),
+        new THREE.Vector3(-4.4, groundHeightAt(-4.4, -22) + 2.4, -22),
+      ],
+      '#67e8f9',
+      false,
+      true,
+      'rail',
+      1,
+    );
+    // L2 Underpass Pillar Slalom on the South Concourse with L3 Overpass Deck
+    const colUnderY = addUnderpassSlalom(
+      'col-south-underpass',
+      'Concourse Underpass',
+      0,
+      78,
+      1,
+      0,
+      26,
+      14,
+      5.4,
+      '#465063',
+      '#f0b85a',
+    );
+    // Pole-Top Balance Perches framing the Colosseum street-to-rooftop ascent
+    addPoleTopPerch('col-pole-se', 'Arena Signal Perch SE', 24, 58, 7.2, 6.2, 0.4, '#67e8f9', 3);
+    addPoleTopPerch('col-pole-sw', 'Arena Signal Perch SW', -24, 58, 7.2, 6.2, -0.4, '#67e8f9', 3);
+    addPoleTopPerch('col-pole-ne', 'Arena Signal Perch NE', 38, -42, 8.8, 6.8, -0.7, '#a5b4fc', 3);
+    // Sagging Overhead Wires connecting Colosseum Concourse Poles & Overpass to High Lines
+    addOverheadWire(
+      'col-wire-south-e',
+      'Concourse Power Wire East',
+      new THREE.Vector3(10, colUnderY + 1.6, 76),
+      new THREE.Vector3(24, groundHeightAt(24, 58) + 7.2, 58),
+      1.6,
+      '#67e8f9',
+      3,
+    );
+    addOverheadWire(
+      'col-wire-south-w',
+      'Concourse Power Wire West',
+      new THREE.Vector3(-10, colUnderY + 1.6, 76),
+      new THREE.Vector3(-24, groundHeightAt(-24, 58) + 7.2, 58),
+      1.6,
+      '#67e8f9',
+      3,
+    );
+    addOverheadWire(
+      'col-wire-high-span',
+      'Grand Arena Sky Cable',
+      new THREE.Vector3(24, groundHeightAt(24, 58) + 7.2, 58),
+      new THREE.Vector3(38, groundHeightAt(38, -42) + 8.8, -42),
+      2.8,
+      '#a5b4fc',
+      4,
+    );
+    // 2 Looping Kinetic Patrol Shuttles around Colosseum Outer Ring
+    addLoopingVehicle(
+      'col-shuttle-1',
+      'Arena Patrol Van',
+      [
+        [0, 96],
+        [72, 68],
+        [96, 0],
+        [68, -72],
+        [0, -96],
+        [-72, -68],
+        [-96, 0],
+        [-68, 72],
+      ],
+      '#2a3447',
+      '#f0b85a',
+      15.5,
+      0.0,
+    );
+    addLoopingVehicle(
+      'col-shuttle-2',
+      'Energy Board Cruiser',
+      [
+        [0, 96],
+        [72, 68],
+        [96, 0],
+        [68, -72],
+        [0, -96],
+        [-72, -68],
+        [-96, 0],
+        [-68, 72],
+      ],
+      '#354057',
+      '#67e8f9',
+      15.5,
+      0.5,
+    );
+
+    // -------------------------------------------------------------------------
+    // 2. THE CITADEL (Earth Nation — Median Ledger Line, Underpass, Wires, Shuttles)
+    // -------------------------------------------------------------------------
+    addRail(
+      'cit-median-boulevard',
+      'Citadel Ledger Median Rail',
+      [
+        new THREE.Vector3(1022, groundHeightAt(1022, -1022) + 1.25, -1022),
+        new THREE.Vector3(1062, groundHeightAt(1062, -1062) + 1.6, -1062),
+        new THREE.Vector3(1105, groundHeightAt(1105, -1105) + 1.75, -1105),
+        new THREE.Vector3(1148, groundHeightAt(1148, -1148) + 1.85, -1148),
+      ],
+      '#34c986',
+      false,
+      true,
+      'rail',
+      0,
+    );
+    addRail(
+      'cit-median-partner-ledge',
+      'Citadel Transfer Stone Ledge',
+      [
+        new THREE.Vector3(1027, groundHeightAt(1027, -1018) + 1.65, -1018),
+        new THREE.Vector3(1067, groundHeightAt(1067, -1058) + 2.1, -1058),
+        new THREE.Vector3(1110, groundHeightAt(1110, -1101) + 2.25, -1101),
+      ],
+      '#78c86e',
+      false,
+      true,
+      'ledge',
+      1,
+    );
+    const citUnderY = addUnderpassSlalom(
+      'cit-ledger-underpass',
+      'Ledger Vault Underpass',
+      1088,
+      -1088,
+      0.707,
+      -0.707,
+      26,
+      14,
+      5.6,
+      '#384d46',
+      '#34c986',
+    );
+    addPoleTopPerch('cit-pole-gate', 'Ledger Lamp Perch', 1054, -1072, 7.8, 6.4, 0.78, '#67e8f9', 3);
+    addPoleTopPerch('cit-pole-plaza', 'Archive Signal Perch', 1134, -1122, 9.6, 6.8, -0.78, '#a5b4fc', 3);
+    addOverheadWire(
+      'cit-wire-boulevard',
+      'Merkle Overhead Cable',
+      new THREE.Vector3(1054, groundHeightAt(1054, -1072) + 7.8, -1072),
+      new THREE.Vector3(1088, citUnderY + 1.8, -1088),
+      1.8,
+      '#34c986',
+      3,
+    );
+    addOverheadWire(
+      'cit-wire-roof-link',
+      'In-Forrest Rooftop Wire',
+      new THREE.Vector3(1088, citUnderY + 1.8, -1088),
+      new THREE.Vector3(1134, groundHeightAt(1134, -1122) + 9.6, -1122),
+      2.2,
+      '#67e8f9',
+      4,
+    );
+    addLoopingVehicle(
+      'cit-shuttle-1',
+      'Ledger Armored Hauler',
+      [
+        [1035, -1035],
+        [1110, -1025],
+        [1210, -1110],
+        [1205, -1215],
+        [1115, -1230],
+        [1025, -1125],
+      ],
+      '#283c36',
+      '#34c986',
+      14.5,
+      0.1,
+    );
+    addLoopingVehicle(
+      'cit-shuttle-2',
+      'Citadel Patrol Shuttle',
+      [
+        [1035, -1035],
+        [1110, -1025],
+        [1210, -1110],
+        [1205, -1215],
+        [1115, -1230],
+        [1025, -1125],
+      ],
+      '#24333d',
+      '#67e8f9',
+      14.5,
+      0.6,
+    );
+
+    // -------------------------------------------------------------------------
+    // 3. THE HIVE (Fire Nation — High-Density Vertical Street-to-Roof Line)
+    // -------------------------------------------------------------------------
+    addRail(
+      'hive-median-forge',
+      'Hive Forge Median Rail',
+      [
+        new THREE.Vector3(892, groundHeightAt(892, 942) + 1.2, 942),
+        new THREE.Vector3(965, groundHeightAt(965, 1005) + 1.55, 1005),
+        new THREE.Vector3(1045, groundHeightAt(1045, 1070) + 1.75, 1070),
+        new THREE.Vector3(1122, groundHeightAt(1122, 1130) + 1.9, 1130),
+      ],
+      '#ff6b35',
+      false,
+      true,
+      'rail',
+      0,
+    );
+    addRail(
+      'hive-median-transfer',
+      'Hive Conduit Transfer Rail',
+      [
+        new THREE.Vector3(896, groundHeightAt(896, 938) + 1.65, 938),
+        new THREE.Vector3(969, groundHeightAt(969, 1001) + 2.05, 1001),
+        new THREE.Vector3(1049, groundHeightAt(1049, 1066) + 2.35, 1066),
+      ],
+      '#ffe08a',
+      false,
+      true,
+      'rail',
+      1,
+    );
+    const hiveUnderY = addUnderpassSlalom(
+      'hive-forge-underpass',
+      'Low Ward Underpass',
+      1005,
+      1038,
+      0.74,
+      0.67,
+      26,
+      14,
+      5.5,
+      '#472e2b',
+      '#ff6b35',
+    );
+    addPoleTopPerch('hive-pole-ward', 'Caldera Signal Perch', 955, 1022, 8.2, 6.4, 0.5, '#ff9f43', 3);
+    addPoleTopPerch('hive-pole-core', 'Honeycomb Tower Perch', 1085, 1110, 10.6, 7.0, -0.5, '#67e8f9', 4);
+    addOverheadWire(
+      'hive-wire-low-high',
+      'Geothermal Power Cable',
+      new THREE.Vector3(955, groundHeightAt(955, 1022) + 8.2, 1022),
+      new THREE.Vector3(1005, hiveUnderY + 1.8, 1038),
+      1.9,
+      '#ff9f43',
+      3,
+    );
+    addOverheadWire(
+      'hive-wire-sky-surge',
+      'AI Server Sky Conduit',
+      new THREE.Vector3(1005, hiveUnderY + 1.8, 1038),
+      new THREE.Vector3(1085, groundHeightAt(1085, 1110) + 10.6, 1110),
+      2.6,
+      '#67e8f9',
+      4,
+    );
+    addLoopingVehicle(
+      'hive-van-1',
+      'Hive Riot Van',
+      [
+        [940, 990],
+        [1080, 1015],
+        [1220, 1095],
+        [1230, 1225],
+        [1095, 1240],
+        [980, 1135],
+      ],
+      '#3a2426',
+      '#ff6b35',
+      16.2,
+      0.0,
+    );
+    addLoopingVehicle(
+      'hive-van-2',
+      'Forge Interceptor Van',
+      [
+        [940, 990],
+        [1080, 1015],
+        [1220, 1095],
+        [1230, 1225],
+        [1095, 1240],
+        [980, 1135],
+      ],
+      '#2c202b',
+      '#ffe08a',
+      16.2,
+      0.33,
+    );
+    addLoopingVehicle(
+      'hive-van-3',
+      'Low Ward Patrol Truck',
+      [
+        [940, 990],
+        [1080, 1015],
+        [1220, 1095],
+        [1230, 1225],
+        [1095, 1240],
+        [980, 1135],
+      ],
+      '#33262e',
+      '#67e8f9',
+      16.2,
+      0.67,
+    );
+
+    // -------------------------------------------------------------------------
+    // 4. THE COLLECTIVE (Water Nation — Canal Median Rail, Hydro Wires, Cadet Vans)
+    // -------------------------------------------------------------------------
+    addRail(
+      'collec-median-hydro',
+      'Collective Canal Median Rail',
+      [
+        new THREE.Vector3(-925, groundHeightAt(-925, 1002) + 1.25, 1002),
+        new THREE.Vector3(-1000, groundHeightAt(-1000, 1060) + 1.65, 1060),
+        new THREE.Vector3(-1078, groundHeightAt(-1078, 1115) + 1.85, 1115),
+      ],
+      '#2ec4b6',
+      false,
+      true,
+      'rail',
+      0,
+    );
+    addRail(
+      'collec-median-partner',
+      'Hydro Terrace Transfer Rail',
+      [
+        new THREE.Vector3(-929, groundHeightAt(-929, 998) + 1.75, 998),
+        new THREE.Vector3(-1004, groundHeightAt(-1004, 1056) + 2.15, 1056),
+        new THREE.Vector3(-1082, groundHeightAt(-1082, 1111) + 2.35, 1111),
+      ],
+      '#67e8f9',
+      false,
+      true,
+      'rail',
+      1,
+    );
+    const collecUnderY = addUnderpassSlalom(
+      'collec-aqueduct-underpass',
+      'Cistern Underpass',
+      -1025,
+      1082,
+      -0.78,
+      0.62,
+      26,
+      14,
+      5.6,
+      '#2c4650',
+      '#2ec4b6',
+    );
+    addPoleTopPerch('collec-pole-canal', 'Hydro Beacon Perch', -970, 1065, 8.0, 6.4, -0.5, '#67e8f9', 3);
+    addPoleTopPerch('collec-pole-hq', 'Cadet Signal Perch', -1100, 1125, 9.8, 6.8, 0.6, '#a5b4fc', 4);
+    addOverheadWire(
+      'collec-wire-canal',
+      'Nanite Overhead Line',
+      new THREE.Vector3(-970, groundHeightAt(-970, 1065) + 8.0, 1065),
+      new THREE.Vector3(-1025, collecUnderY + 1.8, 1082),
+      1.8,
+      '#2ec4b6',
+      3,
+    );
+    addOverheadWire(
+      'collec-wire-nexus',
+      'Swarm Nexus Sky Cable',
+      new THREE.Vector3(-1025, collecUnderY + 1.8, 1082),
+      new THREE.Vector3(-1100, groundHeightAt(-1100, 1125) + 9.8, 1125),
+      2.3,
+      '#67e8f9',
+      4,
+    );
+    addLoopingVehicle(
+      'collec-van-1',
+      'Cadet Corps Patrol Van',
+      [
+        [-960, 1040],
+        [-1065, 1015],
+        [-1215, 1085],
+        [-1230, 1215],
+        [-1100, 1245],
+        [-980, 1165],
+      ],
+      '#233a44',
+      '#2ec4b6',
+      15.0,
+      0.15,
+    );
+    addLoopingVehicle(
+      'collec-van-2',
+      'Cistern Transit Shuttle',
+      [
+        [-960, 1040],
+        [-1065, 1015],
+        [-1215, 1085],
+        [-1230, 1215],
+        [-1100, 1245],
+        [-980, 1165],
+      ],
+      '#1e313d',
+      '#7eeeff',
+      15.0,
+      0.65,
+    );
+
+    // -------------------------------------------------------------------------
+    // 5. AIR DOMINION (Air Nation — Alabaster Median Rail, Sky Wires, Transit Shuttles)
+    // -------------------------------------------------------------------------
+    addRail(
+      'air-median-skyway',
+      'Air Dominion Median Skyway',
+      [
+        new THREE.Vector3(-1012, groundHeightAt(-1012, -1012) + 1.25, -1012),
+        new THREE.Vector3(-1068, groundHeightAt(-1068, -1068) + 1.65, -1068),
+        new THREE.Vector3(-1125, groundHeightAt(-1125, -1125) + 1.9, -1125),
+      ],
+      '#6cb8f5',
+      false,
+      true,
+      'rail',
+      0,
+    );
+    addRail(
+      'air-median-partner',
+      'Quantum Wind Transfer Rail',
+      [
+        new THREE.Vector3(-1016, groundHeightAt(-1016, -1008) + 1.75, -1008),
+        new THREE.Vector3(-1072, groundHeightAt(-1072, -1064) + 2.25, -1064),
+        new THREE.Vector3(-1129, groundHeightAt(-1129, -1121) + 2.5, -1121),
+      ],
+      '#e0f2fe',
+      false,
+      true,
+      'rail',
+      1,
+    );
+    const airUnderY = addUnderpassSlalom(
+      'air-cliff-underpass',
+      'Alabaster Arch Underpass',
+      -1082,
+      -1082,
+      -0.707,
+      -0.707,
+      26,
+      14,
+      5.8,
+      '#46546a',
+      '#8fd6ff',
+    );
+    addPoleTopPerch('air-pole-terrace', 'Spire Beacon Perch', -1042, -1068, 8.6, 6.6, 0.78, '#8fd6ff', 3);
+    addPoleTopPerch('air-pole-parliament', 'Parliament Sky Perch', -1148, -1128, 11.2, 7.2, -0.78, '#e0f2fe', 4);
+    addOverheadWire(
+      'air-wire-terrace',
+      'Quantum Tension Cable',
+      new THREE.Vector3(-1042, groundHeightAt(-1042, -1068) + 8.6, -1068),
+      new THREE.Vector3(-1082, airUnderY + 1.8, -1082),
+      1.9,
+      '#8fd6ff',
+      3,
+    );
+    addOverheadWire(
+      'air-wire-spire-sky',
+      'Entanglement High Wire',
+      new THREE.Vector3(-1082, airUnderY + 1.8, -1082),
+      new THREE.Vector3(-1148, groundHeightAt(-1148, -1128) + 11.2, -1128),
+      2.6,
+      '#e0f2fe',
+      4,
+    );
+    addLoopingVehicle(
+      'air-shuttle-1',
+      'Quantum Express Shuttle',
+      [
+        [-1025, -1025],
+        [-1115, -1015],
+        [-1235, -1085],
+        [-1245, -1215],
+        [-1120, -1245],
+        [-1015, -1135],
+      ],
+      '#34455d',
+      '#8fd6ff',
+      16.0,
+      0.0,
+    );
+    addLoopingVehicle(
+      'air-shuttle-2',
+      'Air Parliament Carrier',
+      [
+        [-1025, -1025],
+        [-1115, -1015],
+        [-1235, -1085],
+        [-1245, -1215],
+        [-1120, -1245],
+        [-1015, -1135],
+      ],
+      '#2a3952',
+      '#e0f2fe',
+      16.0,
+      0.5,
+    );
+
+    // Index all traversal hardware into O(1) 2D Spatial Hash Grids & precompute Transfer Links
+    this.buildSpatialGridsAndTransferLinks();
+    this.updateVehicles(0);
   }
 
-  public update(elapsed: number): void {
+  private insertAABB(
+    grid: Map<number, number[]>,
+    idx: number,
+    minX: number,
+    maxX: number,
+    minZ: number,
+    maxZ: number,
+  ): void {
+    const x0 = Math.floor(minX / SPATIAL_CELL_SIZE);
+    const x1 = Math.floor(maxX / SPATIAL_CELL_SIZE);
+    const z0 = Math.floor(minZ / SPATIAL_CELL_SIZE);
+    const z1 = Math.floor(maxZ / SPATIAL_CELL_SIZE);
+    for (let cx = x0; cx <= x1; cx++) {
+      for (let cz = z0; cz <= z1; cz++) {
+        const key = cellKey(cx, cz);
+        let bucket = grid.get(key);
+        if (!bucket) {
+          bucket = [];
+          grid.set(key, bucket);
+        }
+        bucket.push(idx);
+      }
+    }
+  }
+
+  private buildSpatialGridsAndTransferLinks(): void {
+    for (let i = 0; i < this.rails.length; i++) {
+      const r = this.rails[i];
+      this.insertAABB(this.railGrid, i, r.minX - 4, r.maxX + 4, r.minZ - 4, r.maxZ + 4);
+    }
+    for (let i = 0; i < this.walls.length; i++) {
+      const w = this.walls[i];
+      this.insertAABB(this.wallGrid, i, w.minX, w.maxX, w.minZ, w.maxZ);
+    }
+    for (let i = 0; i < this.ramps.length; i++) {
+      const r = this.ramps[i];
+      this.insertAABB(this.rampGrid, i, r.minX, r.maxX, r.minZ, r.maxZ);
+    }
+    for (let i = 0; i < this.decks.length; i++) {
+      const d = this.decks[i];
+      this.insertAABB(this.deckGrid, i, d.minX, d.maxX, d.minZ, d.maxZ);
+    }
+
+    // Precompute reachable Transfer Partner pairs within transfer budget
+    const maxGap = TRAVERSAL_TUNING.transferPartnerMaxDist;
+    for (let i = 0; i < this.rails.length; i++) {
+      const a = this.rails[i];
+      for (let j = i + 1; j < this.rails.length; j++) {
+        const b = this.rails[j];
+        if (
+          a.maxX + maxGap < b.minX ||
+          b.maxX + maxGap < a.minX ||
+          a.maxZ + maxGap < b.minZ ||
+          b.maxZ + maxGap < a.minZ
+        ) {
+          continue;
+        }
+        a.transferLinks.push(j);
+        b.transferLinks.push(i);
+      }
+    }
+  }
+
+  private sampleVehicleLoop(
+    v: MovingStreetVehicle,
+    dist: number,
+    outPos: THREE.Vector3,
+    outTan: THREE.Vector3,
+  ): void {
+    const d = ((dist % v.totalLength) + v.totalLength) % v.totalLength;
+    const cum = v.cumLengths;
+    const pts = v.route;
+    let segIdx = 0;
+    for (let i = 0; i < cum.length - 1; i++) {
+      if (d <= cum[i + 1]) {
+        segIdx = i;
+        break;
+      }
+      segIdx = i;
+    }
+    const segStart = cum[segIdx];
+    const segLen = Math.max(0.0001, cum[segIdx + 1] - segStart);
+    const t = clamp((d - segStart) / segLen, 0, 1);
+    outPos.lerpVectors(pts[segIdx], pts[segIdx + 1], t);
+    outPos.y = groundHeightAt(outPos.x, outPos.z) + 0.12;
+    outTan.subVectors(pts[segIdx + 1], pts[segIdx]);
+    outTan.y = 0;
+    if (outTan.lengthSq() > 0.0001) outTan.normalize();
+    else outTan.set(0, 0, 1);
+  }
+
+  private updateVehicles(dt: number): void {
+    for (let i = 0; i < this.vehicles.length; i++) {
+      const v = this.vehicles[i];
+      v.distAlong = (v.distAlong + v.speed * dt) % v.totalLength;
+      this.sampleVehicleLoop(v, v.distAlong, _vehPos, _vehTan);
+      v.pos.copy(_vehPos);
+      v.vel.set(_vehTan.x * v.speed, 0, _vehTan.z * v.speed);
+      v.yaw = Math.atan2(_vehTan.x, _vehTan.z);
+      v.cosYaw = Math.cos(v.yaw);
+      v.sinYaw = Math.sin(v.yaw);
+      v.group.position.copy(v.pos);
+      v.group.rotation.y = v.yaw;
+    }
+  }
+
+  public update(elapsed: number, dt = 0.016): void {
     const pulse = 1.15 + Math.sin(elapsed * 3.8) * 0.25;
     for (let i = 0; i < this.animatedGlowMats.length; i++) {
       this.animatedGlowMats[i].emissiveIntensity = pulse;
     }
+    this.linePreviewMat.emissiveIntensity = 2.15 + Math.sin(elapsed * 8.5) * 0.45;
+    if (dt > 0) {
+      this.updateVehicles(dt);
+    }
   }
 
   /**
-   * Finds the closest point on any grind rail within maxDist (with O(1) AABB culling).
+   * Spec §7 — Next-Guide Line Preview Tint:
+   * Highlights the best reachable forward Guide (rail, wire, pole bar) when grinding or airborne.
+   * Zero allocations per frame!
    */
-  public findNearestRail(pos: THREE.Vector3, maxDist = 2.8): RailSnapResult | null {
+  public updateLinePreview(
+    playerPos: THREE.Vector3,
+    forwardX: number,
+    forwardZ: number,
+    activeRailIdx: number,
+    enabled: boolean,
+  ): void {
+    let bestIdx = -1;
+    if (enabled) {
+      let bestScore = -Infinity;
+      const cx0 = Math.floor(playerPos.x / SPATIAL_CELL_SIZE);
+      const cz0 = Math.floor(playerPos.z / SPATIAL_CELL_SIZE);
+      const stamp = ++this.queryCounter;
+
+      for (let dx = -1; dx <= 1; dx++) {
+        for (let dz = -1; dz <= 1; dz++) {
+          const bucket = this.railGrid.get(cellKey(cx0 + dx, cz0 + dz));
+          if (!bucket) continue;
+          for (let b = 0; b < bucket.length; b++) {
+            const rIdx = bucket[b];
+            if (rIdx === activeRailIdx) continue;
+            if (rIdx < this.queryStamp.length) {
+              if (this.queryStamp[rIdx] === stamp) continue;
+              this.queryStamp[rIdx] = stamp;
+            }
+            const rail = this.rails[rIdx];
+            const mid = rail.points[Math.floor(rail.points.length * 0.5)];
+            const rx = mid.x - playerPos.x;
+            const rz = mid.z - playerPos.z;
+            const distSq = rx * rx + rz * rz;
+            if (distSq < 9 || distSq > 40 * 40) continue;
+            const dist = Math.sqrt(distSq);
+            const dot = (rx * forwardX + rz * forwardZ) / dist;
+            if (dot < 0.32) continue;
+            const dy = mid.y - playerPos.y;
+            if (dy < -12 || dy > 10) continue;
+            const isPartner =
+              activeRailIdx >= 0 &&
+              this.rails[activeRailIdx]?.transferLinks.includes(rIdx);
+            const score = dot * 32 - dist * 0.72 + (isPartner ? 14 : 0);
+            if (score > bestScore) {
+              bestScore = score;
+              bestIdx = rIdx;
+            }
+          }
+        }
+      }
+    }
+
+    if (bestIdx !== this.highlightedRailIdx) {
+      if (this.highlightedRailIdx >= 0 && this.rails[this.highlightedRailIdx]) {
+        const prev = this.rails[this.highlightedRailIdx];
+        prev.mesh.material = prev.baseMat;
+      }
+      if (bestIdx >= 0 && this.rails[bestIdx]) {
+        this.rails[bestIdx].mesh.material = this.linePreviewMat;
+      }
+      this.highlightedRailIdx = bestIdx;
+    }
+  }
+
+  /**
+   * Returns true if the player is skating inside an L2 Underpass Pillar Slalom zone.
+   */
+  public isInUnderpass(pos: THREE.Vector3): boolean {
+    for (let i = 0; i < this.underpasses.length; i++) {
+      const u = this.underpasses[i];
+      if (
+        pos.x >= u.minX &&
+        pos.x <= u.maxX &&
+        pos.z >= u.minZ &&
+        pos.z <= u.maxZ &&
+        pos.y < u.roofY
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Spec §3.6 & US-6.3 — Checks Moving Street Vehicle Roof Bounce (Land) vs. Body Hit (Block).
+   */
+  public checkVehicleInteraction(
+    pos: THREE.Vector3,
+    prevY: number,
+    velY: number,
+    roofBounceEnabled: boolean,
+  ): VehicleInteractionResult | null {
+    for (let i = 0; i < this.vehicles.length; i++) {
+      const v = this.vehicles[i];
+      const dx = pos.x - v.pos.x;
+      const dz = pos.z - v.pos.z;
+      if (Math.abs(dx) > 5.5 || Math.abs(dz) > 5.5) continue;
+
+      // Transform into vehicle local space
+      const localX = dx * v.cosYaw - dz * v.sinYaw;
+      const localZ = dx * v.sinYaw + dz * v.cosYaw;
+      if (Math.abs(localX) > v.halfWidth + 0.45 || Math.abs(localZ) > v.halfLength + 0.55) {
+        continue;
+      }
+
+      const roofY = v.pos.y + v.bodyHeight;
+      // Roof Bounce (Land extension): landing or passing just over the flat illuminated roof!
+      if (
+        roofBounceEnabled &&
+        pos.y >= roofY - 0.72 &&
+        pos.y <= roofY + 0.95 &&
+        (prevY >= roofY - 0.95 || velY <= 2.5)
+      ) {
+        return {
+          kind: 'roof_bounce',
+          label: v.label,
+          topY: roofY,
+          vx: v.vel.x,
+          vz: v.vel.z,
+          normalX: 0,
+          normalZ: 0,
+        };
+      }
+
+      // Head-on or side body impact -> Block roadblock!
+      if (pos.y < roofY - 0.55 && pos.y >= v.pos.y - 0.6) {
+        const nLen = Math.hypot(dx, dz) || 1;
+        return {
+          kind: 'block_hit',
+          label: v.label,
+          topY: roofY,
+          vx: v.vel.x,
+          vz: v.vel.z,
+          normalX: dx / nLen,
+          normalZ: dz / nLen,
+        };
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Finds the closest point on any grind rail/wire/pole-bar within maxDist using the 2D Spatial Hash Grid.
+   */
+  public findNearestRail(
+    pos: THREE.Vector3,
+    maxDist = 2.8,
+    excludeRailIdx = -1,
+  ): RailSnapResult | null {
     let bestDistSq = maxDist * maxDist;
     let best: RailSnapResult | null = null;
     const px = pos.x;
     const pz = pos.z;
 
-    for (let rIdx = 0; rIdx < this.rails.length; rIdx++) {
-      const rail = this.rails[rIdx];
-      if (
-        px < rail.minX - maxDist ||
-        px > rail.maxX + maxDist ||
-        pz < rail.minZ - maxDist ||
-        pz > rail.maxZ + maxDist
-      ) {
-        continue;
-      }
+    const cx0 = Math.floor(px / SPATIAL_CELL_SIZE);
+    const cz0 = Math.floor(pz / SPATIAL_CELL_SIZE);
+    const stamp = ++this.queryCounter;
 
-      const pts = rail.points;
-      const cum = rail.cumLengths;
-      for (let i = 0; i < pts.length - 1; i++) {
-        const a = pts[i];
-        const b = pts[i + 1];
-        _tmpSeg.subVectors(b, a);
-        const segLenSq = _tmpSeg.lengthSq();
-        if (segLenSq < 0.0001) continue;
+    for (let ox = -1; ox <= 1; ox++) {
+      for (let oz = -1; oz <= 1; oz++) {
+        const bucket = this.railGrid.get(cellKey(cx0 + ox, cz0 + oz));
+        if (!bucket) continue;
+        for (let b = 0; b < bucket.length; b++) {
+          const rIdx = bucket[b];
+          if (rIdx === excludeRailIdx) continue;
+          if (rIdx < this.queryStamp.length) {
+            if (this.queryStamp[rIdx] === stamp) continue;
+            this.queryStamp[rIdx] = stamp;
+          }
+          const rail = this.rails[rIdx];
+          if (
+            px < rail.minX - maxDist ||
+            px > rail.maxX + maxDist ||
+            pz < rail.minZ - maxDist ||
+            pz > rail.maxZ + maxDist
+          ) {
+            continue;
+          }
 
-        _tmpA.subVectors(pos, a);
-        const t = clamp(_tmpA.dot(_tmpSeg) / segLenSq, 0, 1);
-        _tmpProj.copy(a).addScaledVector(_tmpSeg, t);
+          const pts = rail.points;
+          const cum = rail.cumLengths;
+          for (let i = 0; i < pts.length - 1; i++) {
+            const a = pts[i];
+            const bPt = pts[i + 1];
+            _tmpSeg.subVectors(bPt, a);
+            const segLenSq = _tmpSeg.lengthSq();
+            if (segLenSq < 0.0001) continue;
 
-        const dSq = _tmpProj.distanceToSquared(pos);
-        if (dSq < bestDistSq) {
-          bestDistSq = dSq;
-          const segLen = Math.sqrt(segLenSq);
-          const tan = _tmpSeg.clone().multiplyScalar(1 / segLen);
-          best = {
-            railIndex: rIdx,
-            distAlong: cum[i] + t * segLen,
-            point: _tmpProj.clone(),
-            tangent: tan,
-            distSq: dSq,
-            rail,
-          };
+            _tmpA.subVectors(pos, a);
+            const t = clamp(_tmpA.dot(_tmpSeg) / segLenSq, 0, 1);
+            _tmpProj.copy(a).addScaledVector(_tmpSeg, t);
+
+            const dSq = _tmpProj.distanceToSquared(pos);
+            if (dSq < bestDistSq) {
+              bestDistSq = dSq;
+              const segLen = Math.sqrt(segLenSq);
+              const tan = _tmpSeg.clone().multiplyScalar(1 / segLen);
+              best = {
+                railIndex: rIdx,
+                distAlong: cum[i] + t * segLen,
+                point: _tmpProj.clone(),
+                tangent: tan,
+                distSq: dSq,
+                rail,
+              };
+            }
+          }
         }
       }
     }
@@ -1294,100 +2629,127 @@ export class WorldTrickPark {
   }
 
   /**
-   * Checks if an airborne rider is close enough to a wall-ride billboard (with O(1) AABB culling).
+   * Checks if an airborne rider is close enough to a wall-ride billboard (using 2D Spatial Hash Grid).
    */
   public findWallRideSurface(pos: THREE.Vector3, maxDist = 2.0): WallRideHit | null {
     const px = pos.x;
     const pz = pos.z;
+    const cx0 = Math.floor(px / SPATIAL_CELL_SIZE);
+    const cz0 = Math.floor(pz / SPATIAL_CELL_SIZE);
 
-    for (let i = 0; i < this.walls.length; i++) {
-      const w = this.walls[i];
-      if (px < w.minX || px > w.maxX || pz < w.minZ || pz > w.maxZ) continue;
+    for (let ox = -1; ox <= 1; ox++) {
+      for (let oz = -1; oz <= 1; oz++) {
+        const bucket = this.wallGrid.get(cellKey(cx0 + ox, cz0 + oz));
+        if (!bucket) continue;
+        for (let b = 0; b < bucket.length; b++) {
+          const w = this.walls[bucket[b]];
+          if (px < w.minX || px > w.maxX || pz < w.minZ || pz > w.maxZ) continue;
 
-      _tmpA.subVectors(pos, w.center);
-      const signedDist = _tmpA.dot(w.normal);
-      if (signedDist < -0.6 || signedDist > maxDist) continue;
+          _tmpA.subVectors(pos, w.center);
+          const signedDist = _tmpA.dot(w.normal);
+          if (signedDist < -0.6 || signedDist > maxDist) continue;
 
-      const along = _tmpA.dot(w.tangent);
-      if (Math.abs(along) > w.halfWidth + 0.4) continue;
+          const along = _tmpA.dot(w.tangent);
+          if (Math.abs(along) > w.halfWidth + 0.4) continue;
 
-      const dy = _tmpA.y;
-      if (Math.abs(dy) > w.halfHeight + 0.5) continue;
+          const dy = _tmpA.y;
+          if (Math.abs(dy) > w.halfHeight + 0.5) continue;
 
-      _tmpB
-        .copy(w.center)
-        .addScaledVector(w.tangent, along)
-        .addScaledVector(w.normal, 0.72);
-      _tmpB.y = pos.y;
+          _tmpB
+            .copy(w.center)
+            .addScaledVector(w.tangent, along)
+            .addScaledVector(w.normal, 0.72);
+          _tmpB.y = pos.y;
 
-      return {
-        surfaceId: w.id,
-        point: _tmpB.clone(),
-        normal: w.normal.clone(),
-        tangent: w.tangent.clone(),
-        color: w.color,
-      };
+          return {
+            surfaceId: w.id,
+            point: _tmpB.clone(),
+            normal: w.normal.clone(),
+            tangent: w.tangent.clone(),
+            color: w.color,
+            layer: w.layer,
+          };
+        }
+      }
     }
     return null;
   }
 
   /**
-   * Samples walkable launch ramps (both street-level and rooftop-mounted) with O(1) AABB culling.
+   * Samples walkable launch ramps (street, overpass, and rooftop) using 2D Spatial Hash Grid.
    */
   public sampleRamps(x: number, z: number, curY: number): RampSampleResult | null {
-    for (let i = 0; i < this.ramps.length; i++) {
-      const r = this.ramps[i];
-      if (x < r.minX || x > r.maxX || z < r.minZ || z > r.maxZ) continue;
+    const cx0 = Math.floor(x / SPATIAL_CELL_SIZE);
+    const cz0 = Math.floor(z / SPATIAL_CELL_SIZE);
 
-      const dx = x - r.x;
-      const dz = z - r.z;
-      const along = dx * r.dirX + dz * r.dirZ;
-      const across = -dx * r.dirZ + dz * r.dirX;
+    for (let ox = -1; ox <= 1; ox++) {
+      for (let oz = -1; oz <= 1; oz++) {
+        const bucket = this.rampGrid.get(cellKey(cx0 + ox, cz0 + oz));
+        if (!bucket) continue;
+        for (let b = 0; b < bucket.length; b++) {
+          const r = this.ramps[bucket[b]];
+          if (x < r.minX || x > r.maxX || z < r.minZ || z > r.maxZ) continue;
 
-      if (Math.abs(along) > r.length * 0.52 || Math.abs(across) > r.width * 0.54) {
-        continue;
-      }
+          const dx = x - r.x;
+          const dz = z - r.z;
+          const along = dx * r.dirX + dz * r.dirZ;
+          const across = -dx * r.dirZ + dz * r.dirX;
 
-      const t = clamp((along + r.length * 0.5) / r.length, 0, 1);
-      const surfY = r.baseY + Math.pow(t, 1.35) * r.height;
-      if (curY <= surfY + 1.4 && curY >= r.baseY - 1.2) {
-        return {
-          onRamp: true,
-          height: surfY,
-          nearLip: t > 0.82,
-          launchVx: r.dirX * r.launchPower,
-          launchVy: 15.8 + r.height * 1.65,
-          launchVz: r.dirZ * r.launchPower,
-        };
+          if (Math.abs(along) > r.length * 0.52 || Math.abs(across) > r.width * 0.54) {
+            continue;
+          }
+
+          const t = clamp((along + r.length * 0.5) / r.length, 0, 1);
+          const surfY = r.baseY + Math.pow(t, 1.35) * r.height;
+          if (curY <= surfY + 1.4 && curY >= r.baseY - 1.2) {
+            return {
+              onRamp: true,
+              height: surfY,
+              nearLip: t > 0.82,
+              launchVx: r.dirX * r.launchPower,
+              // Spec §5: Ramp exit beats flat jump by >= 40% height!
+              launchVy: (16.2 + r.height * 1.72) * 1.06,
+              launchVz: r.dirZ * r.launchPower,
+              layer: r.layer,
+            };
+          }
+        }
       }
     }
     return null;
   }
 
   /**
-   * Samples elevated Building Rooftop Level decks so players & squadmates can land, skate,
-   * grind, and ollie smoothly across Level-2 rooftops across every region!
+   * Samples elevated Building Rooftop & Overpass Decks using 2D Spatial Hash Grid.
    */
   public sampleElevatedDecks(x: number, z: number, curY: number): number | null {
     let bestTopY: number | null = null;
+    const cx0 = Math.floor(x / SPATIAL_CELL_SIZE);
+    const cz0 = Math.floor(z / SPATIAL_CELL_SIZE);
 
-    for (let i = 0; i < this.decks.length; i++) {
-      const d = this.decks[i];
-      if (x < d.minX || x > d.maxX || z < d.minZ || z > d.maxZ) continue;
+    for (let ox = -1; ox <= 1; ox++) {
+      for (let oz = -1; oz <= 1; oz++) {
+        const bucket = this.deckGrid.get(cellKey(cx0 + ox, cz0 + oz));
+        if (!bucket) continue;
+        for (let b = 0; b < bucket.length; b++) {
+          const d = this.decks[bucket[b]];
+          if (x < d.minX || x > d.maxX || z < d.minZ || z > d.maxZ) continue;
 
-      const dx = x - d.x;
-      const dz = z - d.z;
-      const localX = dx * d.cosYaw - dz * d.sinYaw;
-      const localZ = dx * d.sinYaw + dz * d.cosYaw;
+          const dx = x - d.x;
+          const dz = z - d.z;
+          const localX = dx * d.cosYaw - dz * d.sinYaw;
+          const localZ = dx * d.sinYaw + dz * d.cosYaw;
 
-      if (Math.abs(localX) > d.halfW + 0.35 || Math.abs(localZ) > d.halfD + 0.35) {
-        continue;
-      }
+          if (Math.abs(localX) > d.halfW + 0.35 || Math.abs(localZ) > d.halfD + 0.35) {
+            continue;
+          }
 
-      // Only catch rider if approaching from above or already standing on the rooftop deck
-      if (curY >= d.topY - 1.35) {
-        if (bestTopY === null || d.topY > bestTopY) {
-          bestTopY = d.topY;
+          // Catch rider approaching from above or already standing on the deck
+          if (curY >= d.topY - 1.35) {
+            if (bestTopY === null || d.topY > bestTopY) {
+              bestTopY = d.topY;
+            }
+          }
         }
       }
     }
